@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"io/fs"
 
 	"bramandscript/ast"
 	"bramandscript/code"
@@ -51,29 +52,54 @@ type LoopContext struct {
 	continueJumps []int
 }
 
+type TryContext struct {
+	inTryBody    bool
+	finallyBlock *ast.BlockStatement
+	loopDepth    int
+}
+
 type Compiler struct {
 	constants        []object.Object
 	symbolTable      *SymbolTable
+	rootSymTable     *SymbolTable
 	scopes           []CompilationScope
 	scopeIndex       int
 	loops            []LoopContext
+	tryStack         []*TryContext
 	iterCount        int
 	destructCount    int
 	currentLine      int
-	importedModules  map[string]bool
-	importingModules map[string]bool
-	moduleExports    map[string][]string
-	moduleSingletons map[string]Symbol
+	importedModules     map[string]bool
+	importingModules    map[string]bool
+	moduleExports       map[string][]string
+	moduleExportSymbols map[string]map[string]Symbol
+	moduleSingletons    map[string]Symbol
 	compileErr       error
 	BaseDir          string
 	currentFile      string
 	currentSource    string
 	Optimize         bool
+	moduleFS         fs.FS
+	moduleFSBase     string
 
 	currentContract         *object.PackageContract
 	importedModulePaths     map[string]string
 	importedModuleSources   map[string][]byte
 	importedModuleManifests map[string]*pkg.Manifest
+}
+
+// SetModuleFS configures an embedded or virtual fs.FS for resolving relative module imports
+// when BaseDir starts with baseDir (e.g. standalone REPL modules).
+func (c *Compiler) SetModuleFS(fsys fs.FS, baseDir string) {
+	c.moduleFS = fsys
+	c.moduleFSBase = baseDir
+}
+
+func (c *Compiler) rootSymbolTable() *SymbolTable {
+	if c.rootSymTable != nil {
+		return c.rootSymTable
+	}
+	return c.symbolTable.globalAllocator()
 }
 
 func (c *Compiler) ImportedModulePaths() map[string]string {
@@ -124,14 +150,16 @@ func New() *Compiler {
 	}
 
 	return &Compiler{
-		constants:        []object.Object{},
-		symbolTable:      symbolTable,
-		scopes:           []CompilationScope{mainScope},
-		scopeIndex:       0,
-		currentLine:      1,
-		importedModules:  make(map[string]bool),
-		importingModules: make(map[string]bool),
+		constants:               []object.Object{},
+		symbolTable:             symbolTable,
+		rootSymTable:            symbolTable,
+		scopes:                  []CompilationScope{mainScope},
+		scopeIndex:              0,
+		currentLine:             1,
+		importedModules:         make(map[string]bool),
+		importingModules:        make(map[string]bool),
 		moduleExports:           make(map[string][]string),
+		moduleExportSymbols:     make(map[string]map[string]Symbol),
 		moduleSingletons:        make(map[string]Symbol),
 		importedModulePaths:     make(map[string]string),
 		importedModuleSources:   make(map[string][]byte),
@@ -142,6 +170,7 @@ func New() *Compiler {
 func NewWithState(s *SymbolTable, constants []object.Object) *Compiler {
 	c := New()
 	c.symbolTable = s
+	c.rootSymTable = s.globalAllocator()
 	c.constants = constants
 	return c
 }
@@ -165,6 +194,9 @@ func (c *Compiler) enterScope() {
 func (c *Compiler) leaveScope() (code.Instructions, []int) {
 	instructions := c.currentInstructions()
 	sourceLines := c.scopes[c.scopeIndex].sourceLines
+	if c.Optimize {
+		instructions, sourceLines = OptimizeBytecodeWithSourceMap(instructions, sourceLines)
+	}
 
 	c.scopes = c.scopes[:len(c.scopes)-1]
 	c.scopeIndex--
@@ -801,13 +833,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
 					}
 
-					err := c.Compile(clause.Body)
-					if err != nil {
+					if err := c.compileBlockAsExpression(clause.Body); err != nil {
 						c.leaveBlockScope()
 						return err
-					}
-					if c.lastInstructionIs(code.OpPop) {
-						c.removeLastPop()
 					}
 					c.leaveBlockScope()
 
@@ -874,13 +902,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
 					}
 
-					err := c.Compile(clause.Body)
-					if err != nil {
+					if err := c.compileBlockAsExpression(clause.Body); err != nil {
 						c.leaveBlockScope()
 						return err
-					}
-					if c.lastInstructionIs(code.OpPop) {
-						c.removeLastPop()
 					}
 					c.leaveBlockScope()
 
@@ -958,13 +982,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
 					}
 
-					err := c.Compile(clause.Body)
-					if err != nil {
+					if err := c.compileBlockAsExpression(clause.Body); err != nil {
 						c.leaveBlockScope()
 						return err
-					}
-					if c.lastInstructionIs(code.OpPop) {
-						c.removeLastPop()
 					}
 					c.leaveBlockScope()
 
@@ -1002,13 +1022,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
 					}
 
-					err := c.Compile(clause.Body)
-					if err != nil {
+					if err := c.compileBlockAsExpression(clause.Body); err != nil {
 						c.leaveBlockScope()
 						return err
-					}
-					if c.lastInstructionIs(code.OpPop) {
-						c.removeLastPop()
 					}
 					c.leaveBlockScope()
 
@@ -1047,12 +1063,8 @@ func (c *Compiler) Compile(node ast.Node) error {
 				nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
 			}
 
-			err := c.Compile(clause.Body)
-			if err != nil {
+			if err := c.compileBlockAsExpression(clause.Body); err != nil {
 				return err
-			}
-			if c.lastInstructionIs(code.OpPop) {
-				c.removeLastPop()
 			}
 
 			endJump := c.emit(code.OpJump, 9999)
@@ -1064,12 +1076,8 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 		if defaultClause != nil {
-			err := c.Compile(defaultClause.Body)
-			if err != nil {
+			if err := c.compileBlockAsExpression(defaultClause.Body); err != nil {
 				return err
-			}
-			if c.lastInstructionIs(code.OpPop) {
-				c.removeLastPop()
 			}
 		} else {
 			c.emit(code.OpNull)
@@ -1083,7 +1091,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 
 	case *ast.FunctionLiteral:
 		outerLoops := c.loops
+		outerTryStack := c.tryStack
 		c.loops = []LoopContext{}
+		c.tryStack = nil
 
 		c.enterScope()
 
@@ -1098,6 +1108,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		err := c.Compile(node.Body)
 		if err != nil {
 			c.loops = outerLoops
+			c.tryStack = outerTryStack
 			return err
 		}
 
@@ -1112,10 +1123,12 @@ func (c *Compiler) Compile(node ast.Node) error {
 		numLocals := c.symbolTable.numDefinitions
 		if numLocals > 65535 {
 			c.loops = outerLoops
+			c.tryStack = outerTryStack
 			return c.makeError(node.Token.Line, node.Token.Col, "function scope exceeds maximum of 65535 local variables")
 		}
 		instructions, sourceLines := c.leaveScope()
 		c.loops = outerLoops
+		c.tryStack = outerTryStack
 
 		for _, s := range freeSymbols {
 			switch s.Scope {
@@ -1431,15 +1444,28 @@ func NewOptimizingCompiler() *Compiler {
 	return c
 }
 
+func (c *Compiler) compileBlockAsExpression(block *ast.BlockStatement) error {
+	if err := c.Compile(block); err != nil {
+		return err
+	}
+	if c.lastInstructionIs(code.OpPop) {
+		c.removeLastPop()
+	} else if !c.lastInstructionIs(code.OpReturnValue) && !c.lastInstructionIs(code.OpReturn) {
+		c.emit(code.OpNull)
+	}
+	return nil
+}
+
 func (c *Compiler) Bytecode() *Bytecode {
 	instructions := c.currentInstructions()
+	sourceLines := c.scopes[c.scopeIndex].sourceLines
 	if c.Optimize {
-		instructions = OptimizeBytecode(instructions)
+		instructions, sourceLines = OptimizeBytecodeWithSourceMap(instructions, sourceLines)
 	}
 	return &Bytecode{
 		Instructions: instructions,
 		Constants:    c.constants,
-		SourceMap:    c.scopes[c.scopeIndex].sourceLines,
+		SourceMap:    sourceLines,
 	}
 }
 

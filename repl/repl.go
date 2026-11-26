@@ -30,9 +30,11 @@ func Start(in io.Reader, out io.Writer) {
 
 	// Execute native BramandScript REPL (repl/repl.bmd)
 	var source string
+	useEmbedded := false
 	data, err := EmbeddedREPL.ReadFile("repl.bmd")
 	if err == nil {
 		source = string(data) + "\nstart_repl();\n"
+		useEmbedded = true
 	} else {
 		data, err := os.ReadFile("repl/repl.bmd")
 		if err == nil {
@@ -46,6 +48,9 @@ func Start(in io.Reader, out io.Writer) {
 	p := parser.New(l)
 	prog := p.ParseProgram()
 	comp := compiler.New()
+	if useEmbedded {
+		comp.SetModuleFS(EmbeddedREPL, "repl")
+	}
 	comp.SetBaseDir("repl")
 	comp.SetCurrentFile("repl/repl.bmd", source)
 	err = comp.Compile(prog)
@@ -239,6 +244,9 @@ func runDisasm(source string, out io.Writer, symbolTable *compiler.SymbolTable, 
 		}
 		fmt.Fprint(out, diag.Format())
 		return
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(out, "[SyntaxError] %s\n", p.Errors()[0])
+		return
 	}
 
 	comp := compiler.NewWithState(symbolTable, constants)
@@ -269,6 +277,9 @@ func runProfile(source string, out io.Writer, symbolTable *compiler.SymbolTable,
 			Hint:     diagnostics.GenerateHint(firstErr.Message),
 		}
 		fmt.Fprint(out, diag.Format())
+		return
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(out, "[SyntaxError] %s\n", p.Errors()[0])
 		return
 	}
 

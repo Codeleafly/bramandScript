@@ -326,8 +326,8 @@ let format_request = fn(opts) {
         }
         i = i + 1;
     }
-    if (!has_cl && len(body) > 0) {
-        hdrs["Content-Length"] = "" + len(body);
+    if (!has_cl && len(bytes(body)) > 0) {
+        hdrs["Content-Length"] = "" + len(bytes(body));
     }
 
     let wire = method + " " + target + " " + version + "\r\n";
@@ -375,7 +375,7 @@ let format_response = fn(status, headers = {}, body = "") {
     }
 
     if (!has_cl) {
-        hdrs["Content-Length"] = "" + len(body_str);
+        hdrs["Content-Length"] = "" + len(bytes(body_str));
     }
     if (!has_conn) {
         hdrs["Connection"] = "close";

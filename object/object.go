@@ -210,6 +210,7 @@ type CompiledFunction struct {
 	FreeNames     []string
 	Contract      *PackageContract
 	IsAsync       bool
+	IsMethod      bool
 }
 
 func (cf *CompiledFunction) Type() ObjectType { return COMPILED_FUNCTION_OBJ }
@@ -280,8 +281,6 @@ type Array struct {
 
 func (a *Array) Type() ObjectType { return ARRAY_OBJ }
 func (a *Array) Inspect() string {
-	a.Mu.RLock()
-	defer a.Mu.RUnlock()
 	return a.inspectDepth(0)
 }
 
@@ -289,9 +288,14 @@ func (a *Array) inspectDepth(depth int) string {
 	if depth >= 16 {
 		return "[...]"
 	}
+	a.Mu.RLock()
+	elemsCopy := make([]Object, len(a.Elements))
+	copy(elemsCopy, a.Elements)
+	a.Mu.RUnlock()
+
 	var out bytes.Buffer
 	var elements []string
-	for _, e := range a.Elements {
+	for _, e := range elemsCopy {
 		if e == nil {
 			elements = append(elements, "null")
 		} else if subArr, ok := e.(*Array); ok {
@@ -330,20 +334,31 @@ func (h *Hash) inspectDepth(depth int) string {
 		return "{...}"
 	}
 	h.Mu.RLock()
-	defer h.Mu.RUnlock()
-
 	if strPair, ok := h.Pairs[(&String{Value: "__str__"}).HashKey()]; ok {
 		if s, ok := strPair.Value.(*String); ok {
-			return s.Value
+			val := s.Value
+			h.Mu.RUnlock()
+			return val
 		}
 	}
+	pairsCopy := make([]HashPair, 0, len(h.Pairs))
+	for _, pair := range h.Pairs {
+		pairsCopy = append(pairsCopy, pair)
+	}
+	h.Mu.RUnlock()
 
 	var out bytes.Buffer
 	var pairs []string
-	for _, pair := range h.Pairs {
+	for _, pair := range pairsCopy {
 		keyStr := "null"
 		if pair.Key != nil {
-			keyStr = pair.Key.Inspect()
+			if subArr, ok := pair.Key.(*Array); ok {
+				keyStr = subArr.inspectDepth(depth + 1)
+			} else if subHash, ok := pair.Key.(*Hash); ok {
+				keyStr = subHash.inspectDepth(depth + 1)
+			} else {
+				keyStr = pair.Key.Inspect()
+			}
 		}
 		var valStr string
 		if pair.Value == nil {

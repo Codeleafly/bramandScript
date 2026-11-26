@@ -140,6 +140,8 @@ func init() {
 					count := int64(len(iter.Elements))
 					iter.Mu.RUnlock()
 					return &object.Integer{Value: count}
+				case *object.Tuple:
+					return &object.Integer{Value: int64(len(iter.Elements))}
 				case *object.Hash:
 					iter.Mu.RLock()
 					count := int64(len(iter.Pairs))
@@ -210,6 +212,11 @@ func init() {
 						return iter.Elements[idx]
 					}
 					return Null
+				case *object.Tuple:
+					if idx >= 0 && idx < len(iter.Elements) {
+						return iter.Elements[idx]
+					}
+					return Null
 				case *object.String:
 					runes := []rune(iter.Value)
 					if idx >= 0 && idx < len(runes) {
@@ -252,6 +259,11 @@ func init() {
 						return keys[idx]
 					}
 					return Null
+				case *object.Tuple:
+					if idx >= 0 && idx < len(iter.Elements) {
+						return iter.Elements[idx]
+					}
+					return Null
 				case *object.String:
 					runes := []rune(iter.Value)
 					if idx >= 0 && idx < len(runes) {
@@ -280,6 +292,10 @@ func init() {
 				}
 				arr := args[0].(*object.Array)
 				arr.Mu.Lock()
+				if arr.ReadOnly {
+					arr.Mu.Unlock()
+					return &object.Error{Message: "TypeError: cannot mutate read-only array"}
+				}
 				arr.Elements = append(arr.Elements, args[1])
 				arr.Mu.Unlock()
 				return arr
@@ -295,6 +311,10 @@ func init() {
 				}
 				arr := args[0].(*object.Array)
 				arr.Mu.Lock()
+				if arr.ReadOnly {
+					arr.Mu.Unlock()
+					return &object.Error{Message: "TypeError: cannot mutate read-only array"}
+				}
 				arr.Elements = append(arr.Elements, args[1])
 				arr.Mu.Unlock()
 				return arr
@@ -311,6 +331,9 @@ func init() {
 				}
 				arr.Mu.Lock()
 				defer arr.Mu.Unlock()
+				if arr.ReadOnly {
+					return &object.Error{Message: "TypeError: cannot mutate read-only array"}
+				}
 				if len(arr.Elements) == 0 {
 					return Null
 				}
@@ -439,8 +462,28 @@ func init() {
 					}
 					return &object.Bytes{Value: resBytes}
 
+				case *object.Tuple:
+					length := int64(len(target.Elements))
+					s, e, step, err := computeSliceBounds(length, startObj, endObj, stepObj)
+					if err != nil {
+						return &object.Error{Message: err.Error()}
+					}
+					newElements := make([]object.Object, 0)
+					if step > 0 {
+						for i := s; i < e; i += step {
+							newElements = append(newElements, target.Elements[i])
+						}
+					} else {
+						for i := s; i > e; i += step {
+							if i >= 0 && i < length {
+								newElements = append(newElements, target.Elements[i])
+							}
+						}
+					}
+					return &object.Tuple{Elements: newElements}
+
 				default:
-					return &object.Error{Message: fmt.Sprintf("first argument to `slice` must be ARRAY, STRING, or BYTES, got %s", args[0].Type())}
+					return &object.Error{Message: fmt.Sprintf("first argument to `slice` must be ARRAY, TUPLE, STRING, or BYTES, got %s", args[0].Type())}
 				}
 			},
 		},
@@ -495,7 +538,16 @@ func init() {
 				switch coll := args[0].(type) {
 				case *object.Array:
 					coll.Mu.RLock()
-					defer coll.Mu.RUnlock()
+					elems := make([]object.Object, len(coll.Elements))
+					copy(elems, coll.Elements)
+					coll.Mu.RUnlock()
+					for _, elem := range elems {
+						if ObjectsEqual(elem, args[1]) {
+							return True
+						}
+					}
+					return False
+				case *object.Tuple:
 					for _, elem := range coll.Elements {
 						if ObjectsEqual(elem, args[1]) {
 							return True
@@ -590,19 +642,11 @@ func init() {
 						if v2, ok := o2.(*object.Boolean); ok {
 							return !v1.Value && v2.Value
 						}
-					case *object.Integer:
-						if v2, ok := o2.(*object.Integer); ok {
-							return v1.Value < v2.Value
-						}
-						if v2, ok := o2.(*object.Float); ok {
-							return float64(v1.Value) < v2.Value
-						}
-					case *object.Float:
-						if v2, ok := o2.(*object.Float); ok {
-							return v1.Value < v2.Value
-						}
-						if v2, ok := o2.(*object.Integer); ok {
-							return v1.Value < float64(v2.Value)
+					case *object.Integer, *object.Float, *object.BigInt, *object.BigFloat:
+						bf1, ok1 := toBigFloat(o1)
+						bf2, ok2 := toBigFloat(o2)
+						if ok1 && ok2 {
+							return bf1.Cmp(bf2) < 0
 						}
 					case *object.String:
 						if v2, ok := o2.(*object.String); ok {
@@ -636,8 +680,15 @@ func init() {
 						runes[i], runes[n-1-i] = runes[n-1-i], runes[i]
 					}
 					return &object.String{Value: string(runes)}
+				case *object.Tuple:
+					n := len(col.Elements)
+					newElems := make([]object.Object, n)
+					for i := 0; i < n; i++ {
+						newElems[i] = col.Elements[n-1-i]
+					}
+					return &object.Tuple{Elements: newElems}
 				default:
-					return &object.Error{Message: fmt.Sprintf("argument to `reverse` must be ARRAY or STRING, got %s", args[0].Type())}
+					return &object.Error{Message: fmt.Sprintf("argument to `reverse` must be ARRAY, TUPLE or STRING, got %s", args[0].Type())}
 				}
 			},
 		},

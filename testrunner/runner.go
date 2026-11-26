@@ -32,12 +32,20 @@ func Run(opts RunnerOptions) int {
 	defer vm.SetTestRunnerActive(false)
 
 	// Ensure ./bramand binary exists for subprocess-based tests (tests 24-27)
+	createdSymlink := false
 	if _, err := os.Stat("./bramand"); err != nil {
 		exe, err := os.Executable()
 		if err == nil {
-			_ = os.Symlink(exe, "./bramand")
+			if os.Symlink(exe, "./bramand") == nil {
+				createdSymlink = true
+			}
 		}
 	}
+	defer func() {
+		if createdSymlink {
+			_ = os.Remove("./bramand")
+		}
+	}()
 
 	files := discoverTestFiles(opts.Paths)
 	if len(files) == 0 {
@@ -119,6 +127,11 @@ func runSingleTestFile(filePath string, verbose bool) FileTestResult {
 	if len(p.SyntaxErrors) > 0 {
 		for _, se := range p.SyntaxErrors {
 			fmt.Printf("  %s[FAIL] SyntaxError (%s:%d:%d): %s%s\n", diagnostics.ColorRed, filePath, se.Line, se.Col, se.Message, diagnostics.ColorReset)
+		}
+		return FileTestResult{Path: filePath, Passed: false, Duration: time.Since(start), Error: "SyntaxError"}
+	} else if len(p.Errors()) > 0 {
+		for _, errMsg := range p.Errors() {
+			fmt.Printf("  %s[FAIL] SyntaxError (%s): %s%s\n", diagnostics.ColorRed, filePath, errMsg, diagnostics.ColorReset)
 		}
 		return FileTestResult{Path: filePath, Passed: false, Duration: time.Since(start), Error: "SyntaxError"}
 	}

@@ -113,6 +113,9 @@ func init() {
 
 	RegisterBuiltin("file_exists", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermRead); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			if len(args) != 1 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
 			}
@@ -127,6 +130,9 @@ func init() {
 
 	RegisterBuiltin("list_dir", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermRead); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			dirPath := "."
 			if len(args) > 0 {
 				if pathObj, ok := args[0].(*object.String); ok {
@@ -173,6 +179,9 @@ func init() {
 
 	RegisterBuiltin("is_dir", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermRead); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			if len(args) != 1 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
 			}
@@ -190,12 +199,19 @@ func init() {
 
 	RegisterBuiltin("env", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermRead); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			if len(args) == 0 {
 				pairs := make(map[object.HashKey]object.HashPair)
 				for _, envStr := range os.Environ() {
 					parts := strings.SplitN(envStr, "=", 2)
 					key := &object.String{Value: parts[0]}
-					val := &object.String{Value: parts[1]}
+					valStr := ""
+					if len(parts) == 2 {
+						valStr = parts[1]
+					}
+					val := &object.String{Value: valStr}
 					pairs[key.HashKey()] = object.HashPair{Key: key, Value: val}
 				}
 				return &object.Hash{Pairs: pairs}
@@ -214,6 +230,9 @@ func init() {
 
 	RegisterBuiltin("set_env", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermWrite); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			if len(args) != 2 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=2", len(args))}
 			}

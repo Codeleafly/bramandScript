@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -41,6 +42,7 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 				c.emit(code.OpSetLocal, symbol.Index)
 			}
 			c.emit(code.OpNull)
+			c.emit(code.OpPop)
 			return true, nil
 		}
 		err := c.Compile(node.Expression)
@@ -451,6 +453,12 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			if err != nil {
 				return true, err
 			}
+			for i := len(c.constants) - 1; i >= 0; i-- {
+				if cf, ok := c.constants[i].(*object.CompiledFunction); ok {
+					cf.IsMethod = true
+					break
+				}
+			}
 			fnSym := c.symbolTable.Define(m.Name, false)
 			c.emit(code.OpSetLocal, fnSym.Index)
 		}
@@ -608,7 +616,10 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 
 			var data []byte
 			var err error
-			if strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") {
+			if strings.HasPrefix(filePath, "embed:modulefs/") && c.moduleFS != nil {
+				relPath := strings.TrimPrefix(filePath, "embed:modulefs/")
+				data, err = fs.ReadFile(c.moduleFS, relPath)
+			} else if strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") {
 				data, err = stdlib.ReadFile(filePath)
 			} else if strings.HasPrefix(filePath, "embed:bundle/") || strings.HasPrefix(filePath, "embed:/bundle/") {
 				data, err = pkg.ReadActiveBundleFile(filePath)
@@ -619,9 +630,13 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 				return true, c.makeError(node.Token.Line, node.Token.Col, "cannot import module '%s': %s", node.Path, err)
 			}
 
-			// Track in compiler bundle discovery tables
+			// Track in compiler bundle discovery tables (avoid clobbering on colliding relative paths)
 			if c.importedModulePaths != nil {
-				c.importedModulePaths[node.Path] = canonicalKey
+				if existing, exists := c.importedModulePaths[node.Path]; !exists || existing == canonicalKey {
+					c.importedModulePaths[node.Path] = canonicalKey
+				} else {
+					c.importedModulePaths[canonicalKey] = canonicalKey
+				}
 			}
 			if c.importedModuleSources != nil {
 				c.importedModuleSources[canonicalKey] = data
@@ -648,14 +663,14 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			l := lexer.New(string(data))
 			p := parser.New(l)
 			moduleProgram := p.ParseProgram()
-			if len(p.Errors()) > 0 {
+			if len(p.SyntaxErrors) > 0 {
+				return true, c.makeError(node.Token.Line, node.Token.Col, "syntax error in module '%s': %s", node.Path, p.SyntaxErrors[0].Message)
+			} else if len(p.Errors()) > 0 {
 				return true, c.makeError(node.Token.Line, node.Token.Col, "syntax error in module '%s': %s", node.Path, p.Errors()[0])
 			}
 
 			prevBaseDir := c.BaseDir
-			if strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") {
-				c.BaseDir = path.Dir(filePath)
-			} else if strings.HasPrefix(filePath, "embed:bundle/") || strings.HasPrefix(filePath, "embed:/bundle/") {
+			if strings.HasPrefix(filePath, "embed:modulefs/") || strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") || strings.HasPrefix(filePath, "embed:bundle/") || strings.HasPrefix(filePath, "embed:/bundle/") {
 				c.BaseDir = path.Dir(filePath)
 			} else {
 				c.BaseDir = filepath.Dir(filePath)
@@ -664,7 +679,13 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			prevFile := c.currentFile
 			prevSource := c.currentSource
 			prevContract := c.currentContract
+			prevSymTable := c.symbolTable
+			prevTryStack := c.tryStack
 
+			// Compile module in an isolated symbol table so module declarations do not overwrite caller bindings
+			modSymTable := NewModuleSymbolTable(c.rootSymbolTable())
+			c.symbolTable = modSymTable
+			c.tryStack = nil
 			c.SetCurrentFile(canonicalKey, string(data))
 			c.currentContract = contract
 
@@ -682,6 +703,8 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 					enteredContract = false
 				}
 				c.BaseDir = prevBaseDir
+				c.symbolTable = prevSymTable
+				c.tryStack = prevTryStack
 				c.SetCurrentFile(prevFile, prevSource)
 				c.currentContract = prevContract
 			}
@@ -762,20 +785,24 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 					return true, err
 				}
 			}
-			restoreFileCtx()
 			c.moduleExports[canonicalKey] = exportedNames
+			exportSyms := make(map[string]Symbol, len(exportedNames))
 
-			// Construct immutable module singleton export hash ONCE
+			// Construct immutable module singleton export hash ONCE from module's isolated symbol table
 			for _, name := range exportedNames {
 				c.emit(code.OpConstant, c.addConstant(&object.String{Value: name}))
-				sym, ok := c.symbolTable.Resolve(name)
+				sym, ok := modSymTable.Resolve(name)
 				if !ok {
 					c.emit(code.OpNull)
 				} else {
+					exportSyms[name] = sym
 					c.loadSymbol(sym)
 				}
 			}
+			c.moduleExportSymbols[canonicalKey] = exportSyms
 			c.emit(code.OpHash, len(exportedNames)*2)
+
+			restoreFileCtx()
 
 			// Mark as immutable module and register in VM module singleton table
 			modPathConst := c.addConstant(&object.String{Value: canonicalKey})
@@ -783,7 +810,7 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 
 			// Define global singleton symbol to hold the immutable hash
 			singletonName := fmt.Sprintf("__mod_singleton_%d", len(c.moduleSingletons))
-			singletonSym = c.symbolTable.DefineGlobal(singletonName, true)
+			singletonSym = c.rootSymbolTable().DefineGlobal(singletonName, true)
 			c.emit(code.OpSetGlobal, singletonSym.Index)
 			c.moduleSingletons[canonicalKey] = singletonSym
 		}
@@ -795,6 +822,23 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 				c.emit(code.OpSetGlobal, aliasSym.Index)
 			} else {
 				c.emit(code.OpSetLocal, aliasSym.Index)
+			}
+		} else {
+			exportSyms := c.moduleExportSymbols[canonicalKey]
+			for _, name := range c.moduleExports[canonicalKey] {
+				if sym, ok := exportSyms[name]; ok {
+					if c.symbolTable.Outer == nil && !c.symbolTable.isBlock {
+						c.symbolTable.store[name] = sym
+					} else {
+						target := c.symbolTable.Define(name, sym.IsConst)
+						c.loadSymbol(sym)
+						if target.Scope == GlobalScope {
+							c.emit(code.OpSetGlobal, target.Index)
+						} else {
+							c.emit(code.OpSetLocal, target.Index)
+						}
+					}
+				}
 			}
 		}
 
@@ -833,6 +877,9 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		if len(c.loops) == 0 {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "'break' statement outside of loop")
 		}
+		if err := c.emitEarlyExitCleanup(len(c.loops)); err != nil {
+			return true, err
+		}
 		breakPos := c.emit(code.OpJump, 9999)
 		c.loops[len(c.loops)-1].breakJumps = append(c.loops[len(c.loops)-1].breakJumps, breakPos)
 
@@ -840,6 +887,9 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		c.currentLine = node.Token.Line
 		if len(c.loops) == 0 {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "'continue' statement outside of loop")
+		}
+		if err := c.emitEarlyExitCleanup(len(c.loops)); err != nil {
+			return true, err
 		}
 		curr := &c.loops[len(c.loops)-1]
 		if curr.continuePos != -1 {
@@ -851,25 +901,73 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 
 	case *ast.ReturnStatement:
 		c.currentLine = node.Token.Line
+		hasFinally := false
+		for _, t := range c.tryStack {
+			if t.finallyBlock != nil {
+				hasFinally = true
+				break
+			}
+		}
 		if node.ReturnValue == nil {
+			if err := c.emitEarlyExitCleanup(0); err != nil {
+				return true, err
+			}
 			c.emit(code.OpReturn)
+		} else if !hasFinally {
+			err := c.Compile(node.ReturnValue)
+			if err != nil {
+				return true, err
+			}
+			if err := c.emitEarlyExitCleanup(0); err != nil {
+				return true, err
+			}
+			c.emit(code.OpReturnValue)
 		} else {
 			err := c.Compile(node.ReturnValue)
 			if err != nil {
 				return true, err
 			}
+			c.destructCount++
+			retName := fmt.Sprintf("__ret_tmp_%d", c.destructCount)
+			retSym := c.symbolTable.Define(retName, false)
+			if retSym.Scope == GlobalScope {
+				c.emit(code.OpSetGlobal, retSym.Index)
+			} else {
+				c.emit(code.OpSetLocal, retSym.Index)
+			}
+			if err := c.emitEarlyExitCleanup(0); err != nil {
+				return true, err
+			}
+			c.loadSymbol(retSym)
 			c.emit(code.OpReturnValue)
 		}
 
 	case *ast.TryCatchStatement:
 		c.currentLine = node.Token.Line
+		tryCtx := &TryContext{
+			inTryBody:    true,
+			finallyBlock: node.FinallyBlock,
+			loopDepth:    len(c.loops),
+		}
+		c.tryStack = append(c.tryStack, tryCtx)
+		popTryCtx := func() {
+			for i := len(c.tryStack) - 1; i >= 0; i-- {
+				if c.tryStack[i] == tryCtx {
+					c.tryStack = append(c.tryStack[:i], c.tryStack[i+1:]...)
+					break
+				}
+			}
+		}
+
 		pushHandlerPos := c.emit(code.OpPushHandler, 9999)
 
 		err := c.Compile(node.Block)
 		if err != nil {
+			popTryCtx()
 			return true, err
 		}
 
+		tryCtx.inTryBody = false
 		c.emit(code.OpPopHandler)
 		jumpPastCatchPos := c.emit(code.OpJump, 9999)
 
@@ -877,8 +975,8 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		c.changeOperand(pushHandlerPos, catchTarget)
 
 		if node.CatchBlock != nil {
+			c.enterBlockScope()
 			if node.CatchVar != nil {
-				c.enterBlockScope()
 				symbol := c.symbolTable.Define(node.CatchVar.Value, false)
 				if symbol.Scope == GlobalScope {
 					c.emit(code.OpSetGlobal, symbol.Index)
@@ -892,18 +990,14 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			for _, s := range node.CatchBlock.Statements {
 				err := c.Compile(s)
 				if err != nil {
-					if node.CatchVar != nil {
-						c.leaveBlockScope()
-					}
+					c.leaveBlockScope()
+					popTryCtx()
 					return true, err
 				}
 			}
-			if node.CatchVar != nil {
-				c.leaveBlockScope()
-			}
+			c.leaveBlockScope()
 		} else {
-			// Try-finally without catch: an exception occurred in try block.
-			// Save error, run finally block, and re-throw the error!
+			// Try-finally without catch: save error, run finally block (without re-triggering own tryCtx), then re-throw.
 			c.enterBlockScope()
 			tmpErrSym := c.symbolTable.Define("__finally_err", false)
 			if tmpErrSym.Scope == GlobalScope {
@@ -913,9 +1007,13 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			}
 
 			if node.FinallyBlock != nil {
+				savedFinally := tryCtx.finallyBlock
+				tryCtx.finallyBlock = nil
 				err := c.Compile(node.FinallyBlock)
+				tryCtx.finallyBlock = savedFinally
 				if err != nil {
 					c.leaveBlockScope()
+					popTryCtx()
 					return true, err
 				}
 			}
@@ -932,6 +1030,7 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		afterCatchPos := len(c.currentInstructions())
 		c.changeOperand(jumpPastCatchPos, afterCatchPos)
 
+		popTryCtx()
 		if node.FinallyBlock != nil {
 			err := c.Compile(node.FinallyBlock)
 			if err != nil {
@@ -983,7 +1082,48 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 	return true, nil
 }
 
+func (c *Compiler) emitEarlyExitCleanup(minLoopDepth int) error {
+	savedStack := append([]*TryContext(nil), c.tryStack...)
+	defer func() { c.tryStack = savedStack }()
+
+	for len(c.tryStack) > 0 {
+		top := c.tryStack[len(c.tryStack)-1]
+		if top.loopDepth < minLoopDepth {
+			break
+		}
+		c.tryStack = c.tryStack[:len(c.tryStack)-1]
+		if top.inTryBody {
+			c.emit(code.OpPopHandler)
+		}
+		if top.finallyBlock != nil {
+			if err := c.Compile(top.finallyBlock); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Compiler) resolveModulePath(importPath string) (string, error) {
+	// Stage -1: Embedded local module FS (used by self-contained REPL / embedded tools)
+	normBase := strings.ReplaceAll(c.BaseDir, "\\", "/")
+	if c.moduleFS != nil && (normBase == c.moduleFSBase || strings.HasPrefix(normBase, "embed:modulefs")) {
+		baseSub := strings.TrimPrefix(normBase, "embed:modulefs/")
+		baseSub = strings.TrimPrefix(baseSub, "embed:modulefs")
+		if baseSub == c.moduleFSBase && !strings.HasPrefix(normBase, "embed:modulefs") {
+			baseSub = ""
+		}
+		rel := path.Clean(path.Join(baseSub, importPath))
+		rel = strings.TrimPrefix(rel, "./")
+		cands := []string{rel, rel + ".bmd", path.Join(rel, "index.bmd"), path.Join(rel, "main.bmd")}
+		for _, cand := range cands {
+			cand = strings.TrimPrefix(cand, "./")
+			if data, err := fs.ReadFile(c.moduleFS, cand); err == nil && len(data) >= 0 {
+				return "embed:modulefs/" + cand, nil
+			}
+		}
+	}
+
 	// Stage 0: Standalone Embedded Bundle (zero-dependency self-contained executables)
 	if pkg.HasActiveBundle() {
 		if bundlePath, _, ok := pkg.ResolveBundleModule(importPath, c.BaseDir); ok {

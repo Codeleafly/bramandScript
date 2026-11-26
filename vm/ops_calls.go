@@ -22,9 +22,9 @@ func (vm *VM) executeCall(numArgs int) error {
 		callee.Mu.RUnlock()
 		if hasCall {
 			if cl, isCl := callPair.Value.(*object.Closure); isCl {
-				cl.Instance = callee
-				vm.stack[vm.sp-1-numArgs] = cl
-				return vm.callClosure(cl, numArgs)
+				bound := &object.Closure{Fn: cl.Fn, Free: cl.Free, Instance: callee}
+				vm.stack[vm.sp-1-numArgs] = bound
+				return vm.callClosure(bound, numArgs)
 			}
 			if b, isB := callPair.Value.(*object.Builtin); isB {
 				vm.stack[vm.sp-1-numArgs] = b
@@ -71,13 +71,6 @@ func (vm *VM) callClosure(cl *object.Closure, numArgs int) error {
 		return vm.push(fut)
 	}
 
-	if cl.Instance == nil && vm.framesIndex > 0 {
-		parentFrame := vm.currentFrame()
-		if parentFrame != nil && parentFrame.cl != nil && parentFrame.cl.Instance != nil {
-			cl.Instance = parentFrame.cl.Instance
-		}
-	}
-
 	if cl.Instance != nil && len(cl.Fn.FreeNames) > 0 {
 		cl.Instance.Mu.RLock()
 		for i, name := range cl.Fn.FreeNames {
@@ -98,6 +91,13 @@ func (vm *VM) callClosure(cl *object.Closure, numArgs int) error {
 	}
 
 	frame := NewFrame(cl, vm.sp-numArgs)
+	neededSP := frame.basePointer + cl.Fn.NumLocals
+	if neededSP < frame.basePointer {
+		return fmt.Errorf("stack overflow: invalid frame stack size")
+	}
+	if err := vm.ensureStack(neededSP); err != nil {
+		return err
+	}
 	if err := vm.pushFrame(frame); err != nil {
 		return err
 	}
@@ -105,7 +105,7 @@ func (vm *VM) callClosure(cl *object.Closure, numArgs int) error {
 	for i := numArgs; i < cl.Fn.NumLocals; i++ {
 		vm.stack[frame.basePointer+i] = nil
 	}
-	vm.sp = frame.basePointer + cl.Fn.NumLocals
+	vm.sp = neededSP
 	return nil
 }
 

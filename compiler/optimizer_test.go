@@ -85,3 +85,43 @@ func TestPeepholeOptimizer(t *testing.T) {
 		t.Fatalf("expected %d instructions after peephole, got %d", expectedLen, len(opt))
 	}
 }
+
+func TestBigIntConstantFolding(t *testing.T) {
+	input := `99999999999999999999999 + 1;`
+	l := lexer.New(input)
+	p := parser.New(l)
+	prog := p.ParseProgram()
+
+	c := NewOptimizingCompiler()
+	if err := c.Compile(prog); err != nil {
+		t.Fatalf("compiler error: %v", err)
+	}
+
+	bc := c.Bytecode()
+	if len(bc.Constants) != 1 {
+		t.Fatalf("expected 1 folded constant, got %d", len(bc.Constants))
+	}
+	if bc.Constants[0].Inspect() != "100000000000000000000000" {
+		t.Fatalf("expected folded BigInt 100000000000000000000000, got %s", bc.Constants[0].Inspect())
+	}
+}
+
+func TestPeepholeSourceMapSyncAndFunctionOptimization(t *testing.T) {
+	ins := code.Instructions{}
+	ins = append(ins, byte(code.OpConstant), 0, 0, 0, 0, 0, 0, 0, 0)
+	ins = append(ins, byte(code.OpDup))
+	ins = append(ins, byte(code.OpPop))
+	ins = append(ins, byte(code.OpPop))
+	src := []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 4}
+
+	opt, optSrc := OptimizeBytecodeWithSourceMap(ins, src)
+	if len(opt) != 10 {
+		t.Fatalf("expected 10 instruction bytes, got %d", len(opt))
+	}
+	if len(optSrc) != len(opt) {
+		t.Fatalf("expected SourceMap len %d matching optimized instructions, got %d", len(opt), len(optSrc))
+	}
+	if optSrc[len(optSrc)-1] != 4 {
+		t.Fatalf("expected final SourceMap line 4, got %d", optSrc[len(optSrc)-1])
+	}
+}

@@ -133,6 +133,8 @@ func (c *TcpConn) Read(maxBytes int) ([]byte, error) {
 	return buf[:n], nil
 }
 
+const maxWsFramePayload int64 = 64 * 1024 * 1024
+
 func (c *TcpConn) ReadLine() (string, error) {
 	c.mu.Lock()
 	if c.Conn == nil {
@@ -146,7 +148,13 @@ func (c *TcpConn) ReadLine() (string, error) {
 	c.mu.Unlock()
 
 	line, err := r.ReadString('\n')
-	if err != nil && err != io.EOF {
+	if err != nil {
+		if err == io.EOF {
+			if len(line) == 0 {
+				return "", io.EOF
+			}
+			return strings.TrimRight(line, "\r\n"), nil
+		}
 		return "", err
 	}
 	return strings.TrimRight(line, "\r\n"), nil
@@ -275,7 +283,13 @@ func (t *TlsConn) ReadLine() (string, error) {
 	t.mu.Unlock()
 
 	line, err := r.ReadString('\n')
-	if err != nil && err != io.EOF {
+	if err != nil {
+		if err == io.EOF {
+			if len(line) == 0 {
+				return "", io.EOF
+			}
+			return strings.TrimRight(line, "\r\n"), nil
+		}
 		return "", err
 	}
 	return strings.TrimRight(line, "\r\n"), nil
@@ -554,7 +568,14 @@ func (w *WsConn) Recv() (string, error) {
 			if err := binary.Read(reader, binary.BigEndian, &l); err != nil {
 				return "", err
 			}
+			if l > uint64(maxWsFramePayload) {
+				return "", fmt.Errorf("websocket frame payload size %d exceeds maximum %d bytes", l, maxWsFramePayload)
+			}
 			payloadLen = int64(l)
+		}
+
+		if payloadLen < 0 || payloadLen > maxWsFramePayload {
+			return "", fmt.Errorf("websocket frame payload length %d out of bounds", payloadLen)
 		}
 
 		var maskKey [4]byte

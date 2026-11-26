@@ -25,10 +25,6 @@ func (vm *VM) executeBinaryOperation(op code.Opcode) error {
 	case (leftType == object.INTEGER_OBJ || leftType == object.FLOAT_OBJ) &&
 		(rightType == object.INTEGER_OBJ || rightType == object.FLOAT_OBJ):
 		return vm.executeBinaryFloatOperation(op, left, right)
-	case leftType == object.BIG_INT_OBJ || rightType == object.BIG_INT_OBJ:
-		return vm.executeBinaryBigIntOperation(op, left, right)
-	case leftType == object.BIG_FLOAT_OBJ || rightType == object.BIG_FLOAT_OBJ:
-		return vm.executeBinaryBigFloatOperation(op, left, right)
 	case leftType == object.BYTES_OBJ || rightType == object.BYTES_OBJ:
 		if op == code.OpAdd {
 			return vm.executeBytesConcatenation(left, right)
@@ -39,6 +35,12 @@ func (vm *VM) executeBinaryOperation(op code.Opcode) error {
 			return vm.executeStringConcatenation(left, right)
 		}
 		return fmt.Errorf("unsupported operator %d for strings", op)
+	case leftType == object.BIG_FLOAT_OBJ || rightType == object.BIG_FLOAT_OBJ ||
+		((leftType == object.BIG_INT_OBJ || rightType == object.BIG_INT_OBJ) &&
+			(leftType == object.FLOAT_OBJ || rightType == object.FLOAT_OBJ)):
+		return vm.executeBinaryBigFloatOperation(op, left, right)
+	case leftType == object.BIG_INT_OBJ || rightType == object.BIG_INT_OBJ:
+		return vm.executeBinaryBigIntOperation(op, left, right)
 	case leftType == object.ARRAY_OBJ && rightType == object.ARRAY_OBJ:
 		if op == code.OpAdd {
 			return vm.executeArrayConcatenation(left, right)
@@ -487,6 +489,10 @@ func (vm *VM) executeArrayConcatenation(left, right object.Object) error {
 	return vm.push(&object.Array{Elements: elements})
 }
 
+func isNumericType(t object.ObjectType) bool {
+	return t == object.INTEGER_OBJ || t == object.FLOAT_OBJ || t == object.BIG_INT_OBJ || t == object.BIG_FLOAT_OBJ
+}
+
 func (vm *VM) executeComparison(op code.Opcode) error {
 	right := vm.pop()
 	left := vm.pop()
@@ -502,20 +508,27 @@ func (vm *VM) executeComparison(op code.Opcode) error {
 		}
 	}
 
-	if left.Type() == object.INTEGER_OBJ && right.Type() == object.INTEGER_OBJ {
+	leftType := left.Type()
+	rightType := right.Type()
+
+	if leftType == object.INTEGER_OBJ && rightType == object.INTEGER_OBJ {
 		return vm.executeIntegerComparison(op, left, right)
 	}
-	if (left.Type() == object.INTEGER_OBJ || left.Type() == object.FLOAT_OBJ) &&
-		(right.Type() == object.INTEGER_OBJ || right.Type() == object.FLOAT_OBJ) {
+	if (leftType == object.INTEGER_OBJ || leftType == object.FLOAT_OBJ) &&
+		(rightType == object.INTEGER_OBJ || rightType == object.FLOAT_OBJ) {
 		return vm.executeFloatComparison(op, left, right)
 	}
-	if left.Type() == object.BIG_INT_OBJ || right.Type() == object.BIG_INT_OBJ {
-		return vm.executeBigIntComparison(op, left, right)
+	if isNumericType(leftType) && isNumericType(rightType) {
+		if leftType == object.BIG_FLOAT_OBJ || rightType == object.BIG_FLOAT_OBJ ||
+			((leftType == object.BIG_INT_OBJ || rightType == object.BIG_INT_OBJ) &&
+				(leftType == object.FLOAT_OBJ || rightType == object.FLOAT_OBJ)) {
+			return vm.executeBigFloatComparison(op, left, right)
+		}
+		if leftType == object.BIG_INT_OBJ || rightType == object.BIG_INT_OBJ {
+			return vm.executeBigIntComparison(op, left, right)
+		}
 	}
-	if left.Type() == object.BIG_FLOAT_OBJ || right.Type() == object.BIG_FLOAT_OBJ {
-		return vm.executeBigFloatComparison(op, left, right)
-	}
-	if left.Type() == object.STRING_OBJ && right.Type() == object.STRING_OBJ {
+	if leftType == object.STRING_OBJ && rightType == object.STRING_OBJ {
 		return vm.executeStringComparison(op, left, right)
 	}
 

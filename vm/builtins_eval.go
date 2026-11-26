@@ -64,7 +64,9 @@ func init() {
 					childVM = New(bytecode)
 				}
 
+				prevVM := GetActiveVM()
 				err = childVM.Run()
+				SetActiveVM(prevVM)
 				if err != nil {
 					return &object.Error{Message: fmt.Sprintf("eval runtime error: %s", err)}
 				}

@@ -111,6 +111,8 @@ func Format(source string) (string, error) {
 	p.ParseProgram()
 	if len(p.SyntaxErrors) > 0 {
 		return source, fmt.Errorf("formatting verification failed: syntax errors detected in formatted code: %s", p.SyntaxErrors[0].Message)
+	} else if len(p.Errors()) > 0 {
+		return source, fmt.Errorf("formatting verification failed: syntax errors detected in formatted code: %s", p.Errors()[0])
 	}
 
 	return result, nil
@@ -201,6 +203,66 @@ func formatLineContent(line string) string {
 	return formattedCode + commentPart
 }
 
+func hasTernaryColonAheadInCode(code string, start int) bool {
+	depth := 0
+	qCount := 0
+	inStr := false
+	var q byte
+
+	for i := start; i < len(code); i++ {
+		ch := code[i]
+		if (ch == '"' || ch == '`') && !isQuoteEscaped(code, i) {
+			if !inStr {
+				inStr = true
+				q = ch
+			} else if q == ch {
+				inStr = false
+			}
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if ch == ';' {
+			return false
+		}
+		if ch == '(' || ch == '[' || ch == '{' {
+			depth++
+		} else if ch == ')' || ch == ']' || ch == '}' {
+			if depth == 0 {
+				return false
+			}
+			depth--
+		} else if depth == 0 {
+			if ch == ',' {
+				return false
+			} else if ch == '?' {
+				// Ignore '??', '??=', '?.'
+				next := byte(0)
+				if i+1 < len(code) {
+					next = code[i+1]
+				}
+				if next == '?' || next == '.' {
+					i++
+					continue
+				}
+				qCount++
+			} else if ch == ':' {
+				if i+1 < len(code) && code[i+1] == ':' {
+					i++
+					continue
+				}
+				if qCount > 0 {
+					qCount--
+				} else {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func formatCodeTokens(code string) string {
 	if code == "" {
 		return ""
@@ -209,6 +271,16 @@ func formatCodeTokens(code string) string {
 	var buf bytes.Buffer
 	inStr := false
 	var q byte
+	delimStack := []byte{0}
+	ternaryStack := []int{0}
+
+	trimBufRightSpaces := func() {
+		s := buf.String()
+		for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
+			buf.Truncate(buf.Len() - 1)
+			s = buf.String()
+		}
+	}
 
 	for i := 0; i < len(code); i++ {
 		ch := code[i]
@@ -229,37 +301,77 @@ func formatCodeTokens(code string) string {
 			continue
 		}
 
-		// Operator and punctuation spacing
 		switch ch {
+		case '(', '[', '{':
+			delimStack = append(delimStack, ch)
+			ternaryStack = append(ternaryStack, 0)
+			buf.WriteByte(ch)
+		case ')', ']', '}':
+			if len(delimStack) > 1 {
+				delimStack = delimStack[:len(delimStack)-1]
+				ternaryStack = ternaryStack[:len(ternaryStack)-1]
+			}
+			buf.WriteByte(ch)
 		case ',':
 			buf.WriteByte(',')
 			if i+1 < len(code) && code[i+1] != ' ' && code[i+1] != '\n' {
 				buf.WriteByte(' ')
 			}
 		case ';':
-			// Remove space before semicolon
-			s := buf.String()
-			for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
-				buf.Truncate(buf.Len() - 1)
-				s = buf.String()
-			}
+			trimBufRightSpaces()
 			buf.WriteByte(';')
 			if i+1 < len(code) && code[i+1] != ' ' && code[i+1] != '\n' && code[i+1] != '}' {
 				buf.WriteByte(' ')
 			}
+		case '?':
+			prev := byte(0)
+			if i > 0 {
+				prev = code[i-1]
+			}
+			next := byte(0)
+			if i+1 < len(code) {
+				next = code[i+1]
+			}
+			if prev == '?' || next == '?' || next == '.' || next == '=' {
+				buf.WriteByte(ch)
+			} else if hasTernaryColonAheadInCode(code, i+1) {
+				trimBufRightSpaces()
+				buf.WriteString(" ? ")
+				ternaryStack[len(ternaryStack)-1]++
+				for i+1 < len(code) && code[i+1] == ' ' {
+					i++
+				}
+			} else {
+				// Postfix try '?' operator: attach tightly to operand
+				trimBufRightSpaces()
+				buf.WriteByte('?')
+			}
 		case ':':
-			// For match cases, hash keys, or ternary
-			s := buf.String()
-			for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
-				buf.Truncate(buf.Len() - 1)
-				s = buf.String()
+			trimBufRightSpaces()
+			if i+1 < len(code) && code[i+1] == ':' {
+				buf.WriteString("::")
+				i++
+				continue
 			}
-			if strings.Contains(s, " ? ") {
-				buf.WriteByte(' ')
-			}
-			buf.WriteByte(':')
-			if i+1 < len(code) && code[i+1] != ' ' && code[i+1] != ':' {
-				buf.WriteByte(' ')
+			topTernaries := &ternaryStack[len(ternaryStack)-1]
+			topDelim := delimStack[len(delimStack)-1]
+			if *topTernaries > 0 {
+				*topTernaries--
+				buf.WriteString(" : ")
+				for i+1 < len(code) && code[i+1] == ' ' {
+					i++
+				}
+			} else if topDelim == '[' {
+				// Slice syntax arr[start:end:step]: keep compact without injecting spaces
+				buf.WriteByte(':')
+				for i+1 < len(code) && code[i+1] == ' ' {
+					i++
+				}
+			} else {
+				buf.WriteByte(':')
+				if i+1 < len(code) && code[i+1] != ' ' && code[i+1] != ':' {
+					buf.WriteByte(' ')
+				}
 			}
 		default:
 			buf.WriteByte(ch)
@@ -268,7 +380,7 @@ func formatCodeTokens(code string) string {
 
 	res := buf.String()
 
-	// Normalize spaces around binary operators
+	// Normalize spaces around compound binary operators
 	operators := []string{
 		"??=", "??", "|>", "<<", ">>", "**", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "=>", "<-", "&&", "||",
 	}
@@ -276,46 +388,83 @@ func formatCodeTokens(code string) string {
 		res = normalizeOpSpacing(res, op)
 	}
 
-	// Single char operators with care
-	singleOps := []string{"=", "+", "*", "/", "%", "<", ">", "&", "|", "^", "?"}
+	// Single-char binary operators (note '?' and ':' are already handled contextually above)
+	singleOps := []string{"=", "+", "*", "/", "%", "<", ">", "&", "|", "^"}
 	for _, op := range singleOps {
 		res = normalizeSingleOpSpacing(res, op)
 	}
 
-	res = normalizeTernaryColon(res)
-
-	// Clean duplicate spaces
-	for strings.Contains(res, "  ") {
-		// Only replace spaces outside of strings
-		res = cleanDuplicateSpacesOutsideStrings(res)
-		break
-	}
-
+	// Clean duplicate spaces outside strings
+	res = cleanDuplicateSpacesOutsideStrings(res)
 	res = cleanParenBracketSpacing(res)
-
-	// Keyword spacing
-	if strings.Contains(res, "}else") {
-		res = strings.ReplaceAll(res, "}else", "} else")
-	}
-	if strings.Contains(res, "else{") {
-		res = strings.ReplaceAll(res, "else{", "else {")
-	}
-
-	// Standard control keywords space before parenthesis
-	keywords := []string{"if", "while", "for", "match"}
-	for _, kw := range keywords {
-		pattern := kw + "("
-		if strings.Contains(res, pattern) {
-			res = strings.ReplaceAll(res, pattern, kw+" (")
-		}
-	}
-
-	// Ensure space before opening brace
-	if strings.Contains(res, "){") {
-		res = strings.ReplaceAll(res, "){", ") {")
-	}
+	res = normalizeKeywordSpacing(res)
 
 	return strings.TrimSpace(res)
+}
+
+func isWordChar(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+func normalizeKeywordSpacing(input string) string {
+	var buf bytes.Buffer
+	inStr := false
+	var q byte
+	keywords := []string{"if", "while", "for", "match"}
+
+	for i := 0; i < len(input); {
+		ch := input[i]
+		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
+			if !inStr {
+				inStr = true
+				q = ch
+			} else if q == ch {
+				inStr = false
+			}
+			buf.WriteByte(ch)
+			i++
+			continue
+		}
+		if inStr {
+			buf.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if strings.HasPrefix(input[i:], "}else") && (i+5 >= len(input) || !isWordChar(input[i+5])) {
+			buf.WriteString("} else")
+			i += 5
+			continue
+		}
+		if strings.HasPrefix(input[i:], "else{") && (i == 0 || !isWordChar(input[i-1])) {
+			buf.WriteString("else {")
+			i += 5
+			continue
+		}
+		if strings.HasPrefix(input[i:], "){") {
+			buf.WriteString(") {")
+			i += 2
+			continue
+		}
+
+		matchedKW := ""
+		for _, kw := range keywords {
+			if strings.HasPrefix(input[i:], kw+"(") && (i == 0 || !isWordChar(input[i-1])) {
+				matchedKW = kw
+				break
+			}
+		}
+		if matchedKW != "" {
+			buf.WriteString(matchedKW)
+			buf.WriteString(" (")
+			i += len(matchedKW) + 1
+			continue
+		}
+
+		buf.WriteByte(ch)
+		i++
+	}
+	return buf.String()
 }
 
 func normalizeOpSpacing(input, op string) string {
@@ -595,6 +744,38 @@ func getLastWord(s string) string {
 	return s[i+1:]
 }
 
+func formatLineDiff(filename, orig, formatted string) string {
+	origLines := strings.Split(orig, "\n")
+	fmtLines := strings.Split(formatted, "\n")
+	var out strings.Builder
+	out.WriteString(fmt.Sprintf("--- a/%s\n+++ b/%s\n", filename, filename))
+	maxLen := len(origLines)
+	if len(fmtLines) > maxLen {
+		maxLen = len(fmtLines)
+	}
+	for i := 0; i < maxLen; i++ {
+		var oLine, fLine string
+		hasO, hasF := i < len(origLines), i < len(fmtLines)
+		if hasO {
+			oLine = origLines[i]
+		}
+		if hasF {
+			fLine = fmtLines[i]
+		}
+		if hasO && hasF && oLine == fLine {
+			continue
+		}
+		out.WriteString(fmt.Sprintf("@@ -%d +%d @@\n", i+1, i+1))
+		if hasO {
+			out.WriteString("- " + oLine + "\n")
+		}
+		if hasF {
+			out.WriteString("+ " + fLine + "\n")
+		}
+	}
+	return out.String()
+}
+
 // RunCLI handles the `bramand fmt` CLI sub-command.
 func RunCLI(opts FormatOptions) int {
 	files := discoverBmdFiles(opts.Paths)
@@ -621,12 +802,15 @@ func RunCLI(opts FormatOptions) int {
 
 		if original != formatted {
 			needsFormat++
-			if opts.Check {
+			if opts.Diff {
+				fmt.Print(formatLineDiff(file, original, formatted))
+			} else if opts.Check {
 				fmt.Printf("  • %s needs formatting\n", file)
-			} else {
+			}
+			if opts.Write && !opts.Check {
 				if err := os.WriteFile(file, []byte(formatted), 0644); err != nil {
 					fmt.Fprintf(os.Stderr, "[ERROR] Failed to write %s: %s\n", file, err)
-				} else {
+				} else if !opts.Diff {
 					fmt.Printf("  [OK] Formatted %s\n", file)
 					formattedCount++
 				}
@@ -638,10 +822,13 @@ func RunCLI(opts FormatOptions) int {
 		if needsFormat > 0 {
 			fmt.Printf("\n[FAIL] %d file(s) need formatting. Run 'bramand fmt' to fix.\n", needsFormat)
 			return 1
-		} else {
-			fmt.Println("[OK] All files properly formatted.")
-			return 0
 		}
+		fmt.Println("[OK] All files properly formatted.")
+		return 0
+	}
+
+	if opts.Diff {
+		return 0
 	}
 
 	if formattedCount > 0 {

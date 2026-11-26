@@ -423,6 +423,9 @@ func init() {
 
 	RegisterBuiltin("os_env_all", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermRead); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			pairs := make(map[object.HashKey]object.HashPair)
 			for _, envStr := range os.Environ() {
 				parts := strings.SplitN(envStr, "=", 2)
@@ -439,6 +442,9 @@ func init() {
 
 	RegisterBuiltin("os_get_env", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermRead); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			if len(args) < 1 {
 				return &object.Error{Message: "os_get_env requires at least 1 argument (key)"}
 			}
@@ -459,6 +465,9 @@ func init() {
 
 	RegisterBuiltin("os_set_env", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
+			if err := CheckPermission(PermWrite); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
 			if len(args) < 2 {
 				return &object.Error{Message: "os_set_env requires at least 2 arguments (key, val)"}
 			}

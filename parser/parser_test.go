@@ -384,3 +384,59 @@ func TestInterpolatedStringEscapeSequences(t *testing.T) {
 		t.Errorf("expected unescaped string %q, got %q", expected, strLit.Value)
 	}
 }
+
+func TestRegressionParserFixes(t *testing.T) {
+	t.Run("TernaryWithParensAndBrackets", func(t *testing.T) {
+		cases := []string{
+			`let x = true ? (1 + 2) : 4;`,
+			`let x = false ? [1, 2] : [3, 4];`,
+			`let x = foo(a? + 1, b ? 10 : 20);`,
+			`let x = cond ? {a: 1} : {b: 2};`,
+		}
+		for _, src := range cases {
+			p := New(lexer.New(src))
+			_ = p.ParseProgram()
+			if len(p.Errors()) > 0 || len(p.SyntaxErrors) > 0 {
+				t.Fatalf("unexpected parse errors for %q: errors=%v syntax=%v", src, p.Errors(), p.SyntaxErrors)
+			}
+		}
+	})
+
+	t.Run("BareReturnBeforeClosingBraceAndLoopSemicolons", func(t *testing.T) {
+		cases := []string{
+			`fn f() { return }`,
+			`fn f() { return };`,
+			`for x in [1, 2] { };`,
+			`while false { };`,
+			"fn f() {}\n[1, 2]",
+		}
+		for _, src := range cases {
+			p := New(lexer.New(src))
+			_ = p.ParseProgram()
+			if len(p.Errors()) > 0 || len(p.SyntaxErrors) > 0 {
+				t.Fatalf("unexpected parse errors for %q: errors=%v syntax=%v", src, p.Errors(), p.SyntaxErrors)
+			}
+		}
+	})
+
+	t.Run("UnifiedSyntaxErrorsAndUnclosedBlocks", func(t *testing.T) {
+		badCases := []string{
+			`fn f(a, a) { return a }`,
+			`struct S { x, x }`,
+			`struct S { fn m() {} fn m() {} }`,
+			`match 1 { default => { 1 } default => { 2 } }`,
+			`if true { let x = 1`,
+			`struct S { x`,
+			`enum E { A`,
+			`match 1 { case 1 => { 1 }`,
+		}
+		for _, src := range badCases {
+			p := New(lexer.New(src))
+			_ = p.ParseProgram()
+			if len(p.SyntaxErrors) == 0 || len(p.Errors()) == 0 {
+				t.Fatalf("expected unified SyntaxErrors & Errors for invalid input %q, got SyntaxErrors=%v Errors=%v",
+					src, p.SyntaxErrors, p.Errors())
+			}
+		}
+	})
+}

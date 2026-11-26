@@ -185,15 +185,24 @@ func (p *Parser) expectPeek(t token.TokenType) bool {
 	return false
 }
 
+func (p *Parser) addSyntaxError(line, col int, errMsg, syntaxMsg string) {
+	p.errors = append(p.errors, errMsg)
+	p.SyntaxErrors = append(p.SyntaxErrors, SyntaxError{
+		Line:    line,
+		Col:     col,
+		Message: syntaxMsg,
+	})
+}
+
 func (p *Parser) peekError(t token.TokenType) {
 	msg := fmt.Sprintf("line %d, col %d: expected next token to be %s, got %s instead",
 		p.peekToken.Line, p.peekToken.Col, t, p.peekToken.Type)
-	p.errors = append(p.errors, msg)
-	p.SyntaxErrors = append(p.SyntaxErrors, SyntaxError{
-		Line:    p.peekToken.Line,
-		Col:     p.peekToken.Col,
-		Message: fmt.Sprintf("expected '%s', but found '%s'", t, p.peekToken.Literal),
-	})
+	p.addSyntaxError(
+		p.peekToken.Line,
+		p.peekToken.Col,
+		msg,
+		fmt.Sprintf("expected '%s', but found '%s'", t, p.peekToken.Literal),
+	)
 }
 
 func (p *Parser) registerPrefix(tokenType token.TokenType, fn prefixParseFn) {
@@ -249,7 +258,8 @@ func (p *Parser) parseMatchExpression() ast.Expression {
 
 		if p.curTokenIs(token.DEFAULT) {
 			if hasDefault {
-				p.errors = append(p.errors, fmt.Sprintf("multiple default clauses in match expression at line %d, col %d", p.curToken.Line, p.curToken.Col))
+				errMsg := fmt.Sprintf("multiple default clauses in match expression at line %d, col %d", p.curToken.Line, p.curToken.Col)
+				p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "multiple default clauses in match expression")
 			}
 			hasDefault = true
 			if !p.expectPeek(token.ARROW) {
@@ -274,7 +284,8 @@ func (p *Parser) parseMatchExpression() ast.Expression {
 		for p.peekTokenIs(token.COMMA) {
 			p.nextToken()
 			if p.peekTokenIs(token.ARROW) {
-				p.errors = append(p.errors, fmt.Sprintf("trailing comma without expression in match clause at line %d, col %d", p.curToken.Line, p.curToken.Col))
+				errMsg := fmt.Sprintf("trailing comma without expression in match clause at line %d, col %d", p.curToken.Line, p.curToken.Col)
+				p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "trailing comma without expression in match clause")
 				break
 			}
 			p.nextToken()
@@ -298,6 +309,11 @@ func (p *Parser) parseMatchExpression() ast.Expression {
 		clause.Body = p.parseBlockStatement()
 		expression.Clauses = append(expression.Clauses, clause)
 		p.nextToken()
+	}
+
+	if !p.curTokenIs(token.RBRACE) {
+		errMsg := fmt.Sprintf("unclosed match expression starting at line %d, col %d: expected '}'", expression.Token.Line, expression.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed match expression: expected '}'")
 	}
 
 	return expression
@@ -345,6 +361,10 @@ func (p *Parser) parseExpression(precedence int) ast.Expression {
 	leftExp := prefix()
 
 	for !p.peekTokenIs(token.SEMICOLON) && precedence < p.peekPrecedence() {
+		if p.curTokenIs(token.RBRACE) && p.peekToken.Line > p.curToken.Line &&
+			(p.peekTokenIs(token.LBRACKET) || p.peekTokenIs(token.LPAREN)) {
+			break
+		}
 		infix := p.infixParseFns[p.peekToken.Type]
 		if infix == nil {
 			return leftExp
@@ -564,6 +584,11 @@ func (p *Parser) parseBlockStatement() *ast.BlockStatement {
 			block.Statements = append(block.Statements, stmt)
 		}
 		p.nextToken()
+	}
+
+	if !p.curTokenIs(token.RBRACE) {
+		errMsg := fmt.Sprintf("unclosed block starting at line %d, col %d: expected '}'", block.Token.Line, block.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed block: expected '}'")
 	}
 
 	return block
@@ -804,7 +829,8 @@ func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Ex
 			p.nextToken()
 			ident := &ast.Identifier{Token: p.curToken, Value: p.curToken.Literal}
 			if seen[ident.Value] {
-				p.errors = append(p.errors, fmt.Sprintf("duplicate parameter '%s' in function definition at line %d, col %d", ident.Value, p.curToken.Line, p.curToken.Col))
+				errMsg := fmt.Sprintf("duplicate parameter '%s' in function definition at line %d, col %d", ident.Value, p.curToken.Line, p.curToken.Col)
+				p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, fmt.Sprintf("duplicate parameter '%s' in function definition", ident.Value))
 			}
 			seen[ident.Value] = true
 			identifiers = append(identifiers, ident)
@@ -1033,8 +1059,10 @@ func (p *Parser) hasMatchingColonAhead() bool {
 	l := *p.l
 	depth := 0
 	questionCount := 0
+	// p.peekToken has already been consumed from p.l by the parser lookahead,
+	// so start scanning from p.peekToken before pulling further tokens from l.
+	tok := p.peekToken
 	for {
-		tok := l.NextToken()
 		if tok.Type == token.EOF || tok.Type == token.SEMICOLON {
 			return false
 		}
@@ -1046,7 +1074,9 @@ func (p *Parser) hasMatchingColonAhead() bool {
 			}
 			depth--
 		} else if depth == 0 {
-			if tok.Type == token.QUESTION {
+			if tok.Type == token.COMMA {
+				return false
+			} else if tok.Type == token.QUESTION {
 				questionCount++
 			} else if tok.Type == token.COLON {
 				if questionCount > 0 {
@@ -1056,6 +1086,7 @@ func (p *Parser) hasMatchingColonAhead() bool {
 				}
 			}
 		}
+		tok = l.NextToken()
 	}
 }
 

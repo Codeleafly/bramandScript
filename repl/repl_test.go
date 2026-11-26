@@ -2,6 +2,7 @@ package repl
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 
@@ -86,5 +87,29 @@ func TestReplExecutionNewlines(t *testing.T) {
 	}
 	if !strings.Contains(out2Str, "42\n") {
 		t.Errorf("Expected clean newline after 42 in: %s", out2Str)
+	}
+}
+
+func TestReplStandaloneOutsideRepoRoot(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd failed: %v", err)
+	}
+	tmpDir := t.TempDir()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("Chdir failed: %v", err)
+	}
+	defer func() { _ = os.Chdir(origDir) }()
+
+	var out bytes.Buffer
+	in := strings.NewReader("1 + 2\n:exit\n")
+	Start(in, &out)
+
+	got := out.String()
+	if strings.Contains(got, "[ERROR] Failed to compile native REPL") {
+		t.Fatalf("REPL failed outside repo root: %s", got)
+	}
+	if !strings.Contains(got, diagnostics.ColorYellow+"3"+diagnostics.ColorReset) {
+		t.Fatalf("Expected REPL output to evaluate 1 + 2 = 3, got: %s", got)
 	}
 }

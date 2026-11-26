@@ -7,6 +7,8 @@ import (
 	"bramandscript/object"
 	"bramandscript/parser"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -227,5 +229,29 @@ func TestConstRedeclarationCompilation(t *testing.T) {
 				t.Fatalf("[%s] expected compile error for const redeclaration, got nil", tt.name)
 			}
 		})
+	}
+}
+
+func TestCollidingRelativeImportsTrackedSeparately(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "a"), 0755)
+	_ = os.MkdirAll(filepath.Join(dir, "b"), 0755)
+	_ = os.WriteFile(filepath.Join(dir, "a", "helper.bmd"), []byte(`let who = "A";`), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "b", "helper.bmd"), []byte(`let who = "B";`), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "a", "mod.bmd"), []byte(`import "./helper.bmd" as h; let name = h.who;`), 0644)
+	_ = os.WriteFile(filepath.Join(dir, "b", "mod.bmd"), []byte(`import "./helper.bmd" as h; let name = h.who;`), 0644)
+
+	mainSrc := `import "./a/mod.bmd" as ma; import "./b/mod.bmd" as mb;`
+	prog := parse(mainSrc)
+	c := New()
+	c.SetBaseDir(dir)
+	if err := c.Compile(prog); err != nil {
+		t.Fatalf("compile failed: %v", err)
+	}
+	if len(c.ImportedModuleSources()) != 4 {
+		t.Fatalf("expected 4 distinct module sources tracked, got %d", len(c.ImportedModuleSources()))
+	}
+	if len(c.ImportedModulePaths()) < 4 {
+		t.Fatalf("expected colliding ./helper.bmd paths preserved without overwriting, got %v", c.ImportedModulePaths())
 	}
 }

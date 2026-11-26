@@ -335,12 +335,17 @@ func init() {
 			if maxVal < minVal {
 				minVal, maxVal = maxVal, minVal
 			}
-			diff := maxVal - minVal + 1
-			n, err := crand.Int(crand.Reader, big.NewInt(diff))
+			diff := new(big.Int).Sub(big.NewInt(maxVal), big.NewInt(minVal))
+			diff.Add(diff, big.NewInt(1))
+			n, err := crand.Int(crand.Reader, diff)
 			if err != nil {
 				return &object.Error{Message: fmt.Sprintf("random_int error: %s", err)}
 			}
-			return &object.Integer{Value: minVal + n.Int64()}
+			res := new(big.Int).Add(big.NewInt(minVal), n)
+			if res.IsInt64() {
+				return &object.Integer{Value: res.Int64()}
+			}
+			return &object.BigInt{Value: res}
 		},
 	})
 
@@ -416,6 +421,10 @@ func init() {
 				}
 			}
 
+			if len(nonce) != gcm.NonceSize() {
+				return &object.Error{Message: fmt.Sprintf("invalid AES-GCM nonce length: got %d bytes, expected %d", len(nonce), gcm.NonceSize())}
+			}
+
 			var aad []byte
 			if len(args) >= 4 && args[3] != Null {
 				aad, _ = getBytesFromObj(args[3])
@@ -476,6 +485,10 @@ func init() {
 				}
 				nonce = cipherBytes[:gcm.NonceSize()]
 				actualCiphertext = cipherBytes[gcm.NonceSize():]
+			}
+
+			if len(nonce) != gcm.NonceSize() {
+				return &object.Error{Message: fmt.Sprintf("invalid AES-GCM nonce length: got %d bytes, expected %d", len(nonce), gcm.NonceSize())}
 			}
 
 			var aad []byte
@@ -668,15 +681,27 @@ func init() {
 				return &object.Hash{Pairs: pairs}
 			}
 			var headerMap map[string]interface{}
-			_ = json.Unmarshal(hBytes, &headerMap)
-			alg := "HS256"
-			if a, ok := headerMap["alg"].(string); ok {
-				alg = strings.ToUpper(a)
+			if err := json.Unmarshal(hBytes, &headerMap); err != nil {
+				pairs := make(map[object.HashKey]object.HashPair)
+				sk := &object.String{Value: "valid"}
+				pairs[sk.HashKey()] = object.HashPair{Key: sk, Value: False}
+				return &object.Hash{Pairs: pairs}
 			}
+
+			headerAlg := ""
+			if a, ok := headerMap["alg"].(string); ok {
+				headerAlg = strings.ToUpper(strings.TrimSpace(a))
+			}
+
+			// Enforce explicit algorithm pinning (defaulting safely to HS256 only when 3rd arg is omitted)
+			// to prevent JWT algorithm confusion attacks (e.g., EdDSA public key used as HS256 secret or alg=none).
+			expectedAlg := "HS256"
 			if len(args) == 3 && args[2] != Null {
-				if s, ok := args[2].(*object.String); ok {
-					alg = strings.ToUpper(s.Value)
+				s, ok := args[2].(*object.String)
+				if !ok {
+					return &object.Error{Message: fmt.Sprintf("third argument (alg) to jwt_verify must be STRING, got %s", args[2].Type())}
 				}
+				expectedAlg = strings.ToUpper(strings.TrimSpace(s.Value))
 			}
 
 			signingInput := parts[0] + "." + parts[1]
@@ -689,25 +714,28 @@ func init() {
 			}
 
 			valid := false
-			switch alg {
-			case "HS256":
-				secBytes, err := getBytesFromObj(args[1])
-				if err == nil {
-					mac := hmac.New(sha256.New, secBytes)
-					mac.Write([]byte(signingInput))
-					expected := mac.Sum(nil)
-					valid = hmac.Equal(sigBytes, expected)
-				}
-			case "EDDSA":
-				pubBytes, err := getBytesFromObj(args[1])
-				if err == nil {
-					if len(pubBytes) == 64 {
-						if dec, err := hex.DecodeString(string(pubBytes)); err == nil && len(dec) == 32 {
-							pubBytes = dec
-						}
+			algMismatch := headerAlg == "" || headerAlg == "NONE" || headerAlg != expectedAlg
+			if !algMismatch {
+				switch expectedAlg {
+				case "HS256":
+					secBytes, err := getBytesFromObj(args[1])
+					if err == nil {
+						mac := hmac.New(sha256.New, secBytes)
+						mac.Write([]byte(signingInput))
+						expected := mac.Sum(nil)
+						valid = hmac.Equal(sigBytes, expected)
 					}
-					if len(pubBytes) == ed25519.PublicKeySize {
-						valid = ed25519.Verify(pubBytes, []byte(signingInput), sigBytes)
+				case "EDDSA":
+					pubBytes, err := getBytesFromObj(args[1])
+					if err == nil {
+						if len(pubBytes) == 64 {
+							if dec, err := hex.DecodeString(string(pubBytes)); err == nil && len(dec) == 32 {
+								pubBytes = dec
+							}
+						}
+						if len(pubBytes) == ed25519.PublicKeySize {
+							valid = ed25519.Verify(pubBytes, []byte(signingInput), sigBytes)
+						}
 					}
 				}
 			}

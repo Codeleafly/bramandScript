@@ -92,6 +92,9 @@ func (p *Parser) parseWhileStatement() *ast.WhileStatement {
 	}
 
 	stmt.Body = p.parseBlockStatement()
+	if p.peekTokenIs(token.SEMICOLON) {
+		p.nextToken()
+	}
 	return stmt
 }
 
@@ -184,6 +187,9 @@ func (p *Parser) parseReturnStatement() *ast.ReturnStatement {
 
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
+		return stmt
+	}
+	if p.peekTokenIs(token.RBRACE) || p.peekTokenIs(token.EOF) {
 		return stmt
 	}
 
@@ -288,6 +294,9 @@ func (p *Parser) parseForInStatement() *ast.ForInStatement {
 	}
 
 	stmt.Body = p.parseBlockStatement()
+	if p.peekTokenIs(token.SEMICOLON) {
+		p.nextToken()
+	}
 	return stmt
 }
 
@@ -349,7 +358,8 @@ func (p *Parser) parseStructStatement() *ast.StructStatement {
 			fn := p.parseFunctionLiteral()
 			if fnLit, ok := fn.(*ast.FunctionLiteral); ok {
 				if fnLit.Name != "" && seenMethods[fnLit.Name] {
-					p.errors = append(p.errors, fmt.Sprintf("duplicate method '%s' in struct '%s' at line %d, col %d", fnLit.Name, stmt.Name.Value, fnLit.Token.Line, fnLit.Token.Col))
+					errMsg := fmt.Sprintf("duplicate method '%s' in struct '%s' at line %d, col %d", fnLit.Name, stmt.Name.Value, fnLit.Token.Line, fnLit.Token.Col)
+					p.addSyntaxError(fnLit.Token.Line, fnLit.Token.Col, errMsg, fmt.Sprintf("duplicate method '%s' in struct '%s'", fnLit.Name, stmt.Name.Value))
 				}
 				seenMethods[fnLit.Name] = true
 				stmt.Methods = append(stmt.Methods, fnLit)
@@ -357,7 +367,8 @@ func (p *Parser) parseStructStatement() *ast.StructStatement {
 		} else if p.curTokenIs(token.IDENT) {
 			fieldName := p.curToken.Literal
 			if seenFields[fieldName] {
-				p.errors = append(p.errors, fmt.Sprintf("duplicate field '%s' in struct '%s' at line %d, col %d", fieldName, stmt.Name.Value, p.curToken.Line, p.curToken.Col))
+				errMsg := fmt.Sprintf("duplicate field '%s' in struct '%s' at line %d, col %d", fieldName, stmt.Name.Value, p.curToken.Line, p.curToken.Col)
+				p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, fmt.Sprintf("duplicate field '%s' in struct '%s'", fieldName, stmt.Name.Value))
 			}
 			seenFields[fieldName] = true
 			stmt.Fields = append(stmt.Fields, &ast.Identifier{Token: p.curToken, Value: fieldName})
@@ -375,6 +386,11 @@ func (p *Parser) parseStructStatement() *ast.StructStatement {
 			})
 		}
 		p.nextToken()
+	}
+
+	if !p.curTokenIs(token.RBRACE) {
+		errMsg := fmt.Sprintf("unclosed struct '%s' starting at line %d, col %d: expected '}'", stmt.Name.Value, stmt.Token.Line, stmt.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed struct definition: expected '}'")
 	}
 
 	if p.peekTokenIs(token.SEMICOLON) {
@@ -426,6 +442,11 @@ func (p *Parser) parseEnumStatement() *ast.EnumStatement {
 			})
 		}
 		p.nextToken()
+	}
+
+	if !p.curTokenIs(token.RBRACE) {
+		errMsg := fmt.Sprintf("unclosed enum '%s' starting at line %d, col %d: expected '}'", stmt.Name.Value, stmt.Token.Line, stmt.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed enum definition: expected '}'")
 	}
 
 	if p.peekTokenIs(token.SEMICOLON) {

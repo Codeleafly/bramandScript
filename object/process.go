@@ -62,6 +62,12 @@ func (p *Process) CloseStdin() error {
 
 // ReadStdout reads up to maxBytes from the process's stdout pipe.
 func (p *Process) ReadStdout(maxBytes int) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("invalid maxBytes %d: must be non-negative", maxBytes)
+	}
+	if maxBytes == 0 {
+		return []byte{}, nil
+	}
 	if p.Stdout == nil {
 		return nil, io.EOF
 	}
@@ -83,6 +89,12 @@ func (p *Process) ReadStdoutAll() ([]byte, error) {
 
 // ReadStderr reads up to maxBytes from the process's stderr pipe.
 func (p *Process) ReadStderr(maxBytes int) ([]byte, error) {
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("invalid maxBytes %d: must be non-negative", maxBytes)
+	}
+	if maxBytes == 0 {
+		return []byte{}, nil
+	}
 	if p.Stderr == nil {
 		return nil, io.EOF
 	}

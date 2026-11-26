@@ -110,3 +110,34 @@ let z = obj?.prop;
 		t.Errorf("Format mismatch.\nGot:\n%s\nWant:\n%s", formatted, expected)
 	}
 }
+
+func TestFormatRegressionEdgeCases(t *testing.T) {
+	input := `let s = "if(x)";
+wait_for(a);
+let b = arr[1:3];
+let b2 = arr[1:4:2];
+let c = x?;
+let c2 = err()?;
+let t = cond?1:2;
+`
+	expected := `let s = "if(x)";
+wait_for(a);
+let b = arr[1:3];
+let b2 = arr[1:4:2];
+let c = x?;
+let c2 = err()?;
+let t = cond ? 1 : 2;
+`
+	formatted, err := Format(input)
+	if err != nil {
+		t.Fatalf("Format error: %s", err)
+	}
+	if formatted != expected {
+		t.Errorf("Formatter regression mismatch.\nGot:\n%s\nWant:\n%s", formatted, expected)
+	}
+
+	diff := formatLineDiff("sample.bmd", "let x=1\n", "let x = 1\n")
+	if !strings.Contains(diff, "--- a/sample.bmd") || !strings.Contains(diff, "+ let x = 1") {
+		t.Errorf("Expected unified diff output, got:\n%s", diff)
+	}
+}

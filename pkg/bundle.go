@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -109,7 +110,8 @@ func IsBundleData(data []byte) bool {
 }
 
 // ResolveBundleModule searches the active bundle for an import path.
-// It checks exact import keys, relative paths against currentBaseDir, and package entrypoints.
+// It prioritizes relative resolution against currentBaseDir before direct/global matches
+// to prevent relative imports like "./helper" in different subdirectories from colliding.
 func ResolveBundleModule(importPath string, currentBaseDir string) (string, *BundleFile, bool) {
 	activeBundleMu.RLock()
 	defer activeBundleMu.RUnlock()
@@ -119,26 +121,23 @@ func ResolveBundleModule(importPath string, currentBaseDir string) (string, *Bun
 	}
 
 	normImport := filepath.ToSlash(filepath.Clean(importPath))
+	isExplicitRel := strings.HasPrefix(importPath, "./") || strings.HasPrefix(importPath, "../")
+	normBase := filepath.ToSlash(currentBaseDir)
 
-	// 1. Direct match on import key
-	if f, ok := activeBundle.Files[importPath]; ok {
-		return "embed:bundle/" + importPath, &f, true
-	}
-	if f, ok := activeBundle.Files[normImport]; ok {
-		return "embed:bundle/" + normImport, &f, true
-	}
+	// 1. Relative resolution first when currentBaseDir is inside embed:bundle
+	if strings.HasPrefix(normBase, "embed:bundle") {
+		base := strings.TrimPrefix(normBase, "embed:bundle/")
+		base = strings.TrimPrefix(base, "embed:bundle")
+		rel := path.Clean(path.Join(base, normImport))
+		rel = strings.TrimPrefix(rel, "./")
 
-	// 2. Relative resolution if base dir is an embedded bundle path
-	if strings.HasPrefix(currentBaseDir, "embed:bundle/") {
-		base := strings.TrimPrefix(currentBaseDir, "embed:bundle/")
-		rel := filepath.ToSlash(filepath.Clean(filepath.Join(base, normImport)))
-
-		// Try exact rel, rel.bmd, and rel/index.bmd, rel/main.bmd
 		candidates := []string{
 			rel,
+			"./" + rel,
 			rel + ".bmd",
-			filepath.ToSlash(filepath.Join(rel, "main.bmd")),
-			filepath.ToSlash(filepath.Join(rel, "index.bmd")),
+			"./" + rel + ".bmd",
+			path.Join(rel, "main.bmd"),
+			path.Join(rel, "index.bmd"),
 		}
 		for _, cand := range candidates {
 			if f, ok := activeBundle.Files[cand]; ok {
@@ -147,16 +146,26 @@ func ResolveBundleModule(importPath string, currentBaseDir string) (string, *Bun
 		}
 	}
 
-	// 3. Fallback: match by filename or suffix
-	for k, f := range activeBundle.Files {
-		cleanK := filepath.ToSlash(filepath.Clean(k))
-		if cleanK == normImport ||
-			cleanK == normImport+".bmd" ||
-			strings.HasSuffix(cleanK, "/"+normImport) ||
-			strings.HasSuffix(cleanK, "/"+normImport+".bmd") ||
-			strings.HasSuffix(cleanK, "/"+normImport+"/main.bmd") ||
-			strings.HasSuffix(cleanK, "/"+normImport+"/index.bmd") {
-			return "embed:bundle/" + k, &f, true
+	// 2. Direct match on import key
+	if f, ok := activeBundle.Files[importPath]; ok {
+		return "embed:bundle/" + importPath, &f, true
+	}
+	if f, ok := activeBundle.Files[normImport]; ok {
+		return "embed:bundle/" + normImport, &f, true
+	}
+
+	// 3. Fallback: match by package/module suffix for non-relative imports
+	if !isExplicitRel {
+		for k, f := range activeBundle.Files {
+			cleanK := filepath.ToSlash(filepath.Clean(k))
+			if cleanK == normImport ||
+				cleanK == normImport+".bmd" ||
+				strings.HasSuffix(cleanK, "/"+normImport) ||
+				strings.HasSuffix(cleanK, "/"+normImport+".bmd") ||
+				strings.HasSuffix(cleanK, "/"+normImport+"/main.bmd") ||
+				strings.HasSuffix(cleanK, "/"+normImport+"/index.bmd") {
+				return "embed:bundle/" + k, &f, true
+			}
 		}
 	}
 
@@ -264,7 +273,31 @@ func BuildBundle(
 		mainDir = filepath.Dir(absMain)
 	}
 
+	allEntries := make([]struct {
+		importPath   string
+		resolvedPath string
+	}, 0, len(importedPaths)+len(importedSources))
+	coveredResolved := make(map[string]bool)
 	for importPath, resolvedPath := range importedPaths {
+		allEntries = append(allEntries, struct {
+			importPath   string
+			resolvedPath string
+		}{importPath, resolvedPath})
+		coveredResolved[resolvedPath] = true
+	}
+	for resolvedPath := range importedSources {
+		if !coveredResolved[resolvedPath] {
+			allEntries = append(allEntries, struct {
+				importPath   string
+				resolvedPath string
+			}{resolvedPath, resolvedPath})
+		}
+	}
+
+	for _, entry := range allEntries {
+		importPath := entry.importPath
+		resolvedPath := entry.resolvedPath
+
 		// Skip stdlib imports bundled via embed.FS
 		if strings.HasPrefix(resolvedPath, "embed:stdlib/") {
 			continue
@@ -301,15 +334,28 @@ func BuildBundle(
 			PackageName: pkgName,
 		}
 
-		// Register under exact import path and normalized import path
-		bundle.Files[importPath] = bf
 		normImport := filepath.ToSlash(filepath.Clean(importPath))
-		bundle.Files[normImport] = bf
+		isRelSpec := strings.HasPrefix(importPath, "./") || strings.HasPrefix(importPath, "../")
 
-		// If relative path from mainDir, register clean relative path
-		if rel, err := filepath.Rel(mainDir, resolvedPath); err == nil {
-			bundle.Files[filepath.ToSlash(rel)] = bf
-			bundle.Files["./"+filepath.ToSlash(rel)] = bf
+		// Register clean relative path from mainDir so nested "./helper.bmd" in distinct subdirs stay isolated
+		registeredRel := false
+		if rel, err := filepath.Rel(mainDir, resolvedPath); err == nil && !strings.HasPrefix(rel, "..") {
+			relSlash := filepath.ToSlash(rel)
+			relBF := bf
+			relBF.VirtualPath = relSlash
+			bundle.Files[relSlash] = relBF
+			bundle.Files["./"+relSlash] = relBF
+			registeredRel = true
+		}
+
+		// Register non-relative package keys directly; only register explicit relative keys if outside mainDir
+		if (!isRelSpec && importPath != resolvedPath) || !registeredRel {
+			if _, exists := bundle.Files[importPath]; !exists {
+				bundle.Files[importPath] = bf
+			}
+			if _, exists := bundle.Files[normImport]; !exists {
+				bundle.Files[normImport] = bf
+			}
 		}
 
 		// If resolved path is inside a package directory, walk and include all .bmd sibling files

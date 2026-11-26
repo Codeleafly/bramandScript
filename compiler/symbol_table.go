@@ -20,6 +20,7 @@ type Symbol struct {
 
 type SymbolTable struct {
 	Outer       *SymbolTable
+	sharedRoot  *SymbolTable
 	isBlock     bool
 	CurrentFile string
 
@@ -35,6 +36,41 @@ func NewSymbolTable() *SymbolTable {
 		store:       s,
 		FreeSymbols: []Symbol{},
 	}
+}
+
+// NewModuleSymbolTable creates an isolated top-level symbol table for an imported module
+// that copies only builtins and allocates global slots from root's counter to prevent
+// caller variable shadowing while avoiding VM global slot collisions.
+func NewModuleSymbolTable(root *SymbolTable) *SymbolTable {
+	mod := NewSymbolTable()
+	if root != nil {
+		allocRoot := root.globalAllocator()
+		mod.sharedRoot = allocRoot
+		for k, v := range allocRoot.store {
+			if v.Scope == BuiltinScope {
+				mod.store[k] = v
+			}
+		}
+	}
+	return mod
+}
+
+func (s *SymbolTable) globalAllocator() *SymbolTable {
+	curr := s
+	for curr.Outer != nil {
+		curr = curr.Outer
+	}
+	if curr.sharedRoot != nil {
+		return curr.sharedRoot.globalAllocator()
+	}
+	return curr
+}
+
+func (s *SymbolTable) allocGlobalIndex() int {
+	alloc := s.globalAllocator()
+	idx := alloc.numDefinitions
+	alloc.numDefinitions++
+	return idx
 }
 
 func NewEnclosedSymbolTable(outer *SymbolTable) *SymbolTable {
@@ -80,11 +116,9 @@ func (s *SymbolTable) Define(name string, isConst bool) Symbol {
 	if fnScope == nil || fnScope.Outer == nil {
 		scope = GlobalScope
 		if fnScope != nil {
-			index = fnScope.numDefinitions
-			fnScope.numDefinitions++
+			index = fnScope.allocGlobalIndex()
 		} else {
-			index = s.numDefinitions
-			s.numDefinitions++
+			index = s.allocGlobalIndex()
 		}
 	} else {
 		scope = LocalScope
@@ -108,11 +142,10 @@ func (s *SymbolTable) DefineGlobal(name string, isConst bool) Symbol {
 	sym := Symbol{
 		Name:    name,
 		Scope:   GlobalScope,
-		Index:   root.numDefinitions,
+		Index:   root.allocGlobalIndex(),
 		IsConst: isConst,
 		File:    root.CurrentFile,
 	}
-	root.numDefinitions++
 	root.store[name] = sym
 	return sym
 }

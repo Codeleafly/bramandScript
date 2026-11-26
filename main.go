@@ -119,7 +119,7 @@ func main() {
 		exitCode := formatter.RunCLI(formatter.FormatOptions{
 			Paths: fmtPaths,
 			Check: check,
-			Write: !check,
+			Write: !check && !diff,
 			Diff:  diff,
 		})
 		safeExit(exitCode)
@@ -253,7 +253,7 @@ func checkEmbeddedStandalone() bool {
 			safeExit(1)
 		}
 		pkg.RegisterActiveBundle(bundle)
-		executeSource(bundle.MainSource, exePath)
+		executeSource(bundle.MainSource, "embed:bundle/"+filepath.Base(bundle.MainFile))
 		return true
 	}
 
@@ -308,6 +308,9 @@ func handleBuildCommand(args []string) {
 	prog := p.ParseProgram()
 	if len(p.SyntaxErrors) > 0 {
 		fmt.Fprintf(os.Stderr, "[ERROR] Syntax error in '%s': %s (line %d, col %d)\n", inputFile, p.SyntaxErrors[0].Message, p.SyntaxErrors[0].Line, p.SyntaxErrors[0].Col)
+		safeExit(1)
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(os.Stderr, "[ERROR] Syntax error in '%s': %s\n", inputFile, p.Errors()[0])
 		safeExit(1)
 	}
 	var comp *compiler.Compiler
@@ -473,7 +476,11 @@ func executeSourceOpt(source, filename string, optimize bool) {
 	} else {
 		comp = compiler.New()
 	}
-	comp.SetBaseDir(filepath.Dir(filename))
+	if strings.HasPrefix(filename, "embed:bundle/") {
+		comp.SetBaseDir("embed:bundle/")
+	} else {
+		comp.SetBaseDir(filepath.Dir(filename))
+	}
 	comp.SetCurrentFile(filename, source)
 	err := comp.Compile(program)
 	if err != nil {
@@ -689,6 +696,9 @@ func handleDisasmCommand(args []string) {
 		}
 		fmt.Fprint(os.Stderr, diag.Format())
 		safeExit(1)
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(os.Stderr, "[ERROR] Syntax error in '%s': %s\n", filename, p.Errors()[0])
+		safeExit(1)
 	}
 
 	var comp *compiler.Compiler
@@ -697,7 +707,11 @@ func handleDisasmCommand(args []string) {
 	} else {
 		comp = compiler.New()
 	}
-	comp.SetBaseDir(filepath.Dir(filename))
+	if strings.HasPrefix(filename, "embed:bundle/") {
+		comp.SetBaseDir("embed:bundle/")
+	} else {
+		comp.SetBaseDir(filepath.Dir(filename))
+	}
 	comp.SetCurrentFile(filename, source)
 	if err := comp.Compile(prog); err != nil {
 		fmt.Fprintf(os.Stderr, "[ERROR] Compilation failed: %s\n", err)
@@ -728,10 +742,17 @@ func handleProfileCommand(filename string) {
 		}
 		fmt.Fprint(os.Stderr, diag.Format())
 		safeExit(1)
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(os.Stderr, "[ERROR] Syntax error in '%s': %s\n", filename, p.Errors()[0])
+		safeExit(1)
 	}
 
 	comp := compiler.New()
-	comp.SetBaseDir(filepath.Dir(filename))
+	if strings.HasPrefix(filename, "embed:bundle/") {
+		comp.SetBaseDir("embed:bundle/")
+	} else {
+		comp.SetBaseDir(filepath.Dir(filename))
+	}
 	comp.SetCurrentFile(filename, source)
 	if err := comp.Compile(prog); err != nil {
 		fmt.Fprintf(os.Stderr, "[ERROR] Compilation failed: %s\n", err)
@@ -802,6 +823,9 @@ func handleRecordCommand(args []string) {
 	if len(p.SyntaxErrors) > 0 {
 		fmt.Fprintf(os.Stderr, "[ERROR] Syntax error in '%s': %s\n", sourceFile, p.SyntaxErrors[0].Message)
 		safeExit(1)
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(os.Stderr, "[ERROR] Syntax error in '%s': %s\n", sourceFile, p.Errors()[0])
+		safeExit(1)
 	}
 
 	comp := compiler.New()
@@ -813,9 +837,9 @@ func handleRecordCommand(args []string) {
 	}
 
 	machine := vm.New(comp.Bytecode())
-	trace, err := machine.RunRecorded(sourceFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ERROR] Execution error: %s\n", err)
+	trace, runErr := machine.RunRecorded(sourceFile)
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "[ERROR] Execution error: %s\n", runErr)
 	}
 
 	if trace != nil {
@@ -824,6 +848,9 @@ func handleRecordCommand(args []string) {
 			safeExit(1)
 		}
 		fmt.Printf("[OK] Execution recorded: %d steps written to %s\n", trace.TotalSteps, outputTrace)
+	}
+	if runErr != nil {
+		safeExit(1)
 	}
 }
 

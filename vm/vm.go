@@ -439,16 +439,22 @@ func ExecuteCallable(callable object.Object, args ...object.Object) (object.Obje
 	case *object.Builtin:
 		return fn.Fn(args...), nil
 	case *object.Closure:
+		if len(args) > fn.Fn.NumParameters {
+			return nil, fmt.Errorf("wrong number of arguments: want=%d, got=%d", fn.Fn.NumParameters, len(args))
+		}
+
 		vm := GetActiveVM()
 		var constants []object.Object
 		var globalsStore *GlobalsStore
 		var profiler *Profiler
+		var contracts []*object.PackageContract
 		maxFrames := DefaultMaxFrames
 		maxStackSize := DefaultMaxStackSize
 		if vm != nil {
 			constants = vm.constants
 			globalsStore = vm.globalsStore
 			profiler = vm.profiler
+			contracts = append([]*object.PackageContract(nil), vm.activeContracts...)
 			maxFrames = vm.maxFrames
 			maxStackSize = vm.maxStackSize
 		}
@@ -457,26 +463,39 @@ func ExecuteCallable(callable object.Object, args ...object.Object) (object.Obje
 		frame := NewFrame(fn, 0)
 		childFrames[0] = frame
 
-		childStack := make([]object.Object, InitialStackSize)
+		needed := fn.Fn.NumLocals
+		if len(args) > needed {
+			needed = len(args)
+		}
+		if needed > maxStackSize {
+			return nil, fmt.Errorf("stack overflow: maximum stack size of %d exceeded", maxStackSize)
+		}
+		stackCap := InitialStackSize
+		for stackCap < needed {
+			stackCap *= 2
+		}
+		if stackCap > maxStackSize {
+			stackCap = maxStackSize
+		}
+		childStack := make([]object.Object, stackCap)
 		for i, arg := range args {
 			childStack[i] = arg
 		}
-
-		sp := fn.Fn.NumLocals
-		if sp < len(args) {
-			sp = len(args)
+		for i := len(args); i < fn.Fn.NumParameters; i++ {
+			childStack[i] = Null
 		}
 
 		childVM := &VM{
-			constants:    constants,
-			stack:        childStack,
-			sp:           sp,
-			globalsStore: globalsStore,
-			frames:       childFrames,
-			framesIndex:  1,
-			maxFrames:    maxFrames,
-			maxStackSize: maxStackSize,
-			profiler:     profiler,
+			constants:       constants,
+			stack:           childStack,
+			sp:              needed,
+			globalsStore:    globalsStore,
+			frames:          childFrames,
+			framesIndex:     1,
+			maxFrames:       maxFrames,
+			maxStackSize:    maxStackSize,
+			profiler:        profiler,
+			activeContracts: contracts,
 		}
 		oldVM := vm
 		SetActiveVM(childVM)
@@ -486,7 +505,11 @@ func ExecuteCallable(callable object.Object, args ...object.Object) (object.Obje
 		if err != nil {
 			return nil, err
 		}
-		return childVM.LastPoppedStackElem(), nil
+		res := childVM.LastPoppedStackElem()
+		if res == nil {
+			return Null, nil
+		}
+		return res, nil
 	default:
 		return nil, fmt.Errorf("object is not callable: %s", callable.Type())
 	}
@@ -552,6 +575,11 @@ func (vm *VM) executeReturnValue(returnValue object.Object) error {
 		frame.cl.Instance.Mu.Unlock()
 	}
 	if vm.framesIndex == 0 {
+		for i := frame.basePointer; i < vm.sp && i < len(vm.stack); i++ {
+			vm.stack[i] = nil
+		}
+		vm.sp = 0
+		vm.stack[0] = returnValue
 		return nil
 	}
 	for i := frame.basePointer; i < vm.sp; i++ {
@@ -571,6 +599,32 @@ func (vm *VM) StackTop() object.Object {
 
 func (vm *VM) LastPoppedStackElem() object.Object {
 	return vm.stack[vm.sp]
+}
+
+func (vm *VM) ensureStack(needed int) error {
+	limit := vm.maxStackSize
+	if limit <= 0 {
+		limit = DefaultMaxStackSize
+	}
+	if needed > limit {
+		return fmt.Errorf("stack overflow: maximum stack size of %d exceeded", limit)
+	}
+	if needed > len(vm.stack) {
+		newCap := len(vm.stack) * 2
+		if newCap == 0 {
+			newCap = InitialStackSize
+		}
+		for newCap < needed {
+			newCap *= 2
+		}
+		if newCap > limit {
+			newCap = limit
+		}
+		newStack := make([]object.Object, newCap)
+		copy(newStack, vm.stack)
+		vm.stack = newStack
+	}
+	return nil
 }
 
 func (vm *VM) push(o object.Object) error {
@@ -607,7 +661,9 @@ func (vm *VM) pop() object.Object {
 }
 
 func (vm *VM) Run() error {
+	prevActive := GetActiveVM()
 	SetActiveVM(vm)
+	defer SetActiveVM(prevActive)
 	if vm.Timeout > 0 && vm.StartTime.IsZero() {
 		vm.StartTime = time.Now()
 	}
@@ -1169,6 +1225,11 @@ func (vm *VM) runLoop() error {
 				frame.cl.Instance.Mu.Unlock()
 			}
 			if vm.framesIndex == 0 {
+				for i := frame.basePointer; i < vm.sp && i < len(vm.stack); i++ {
+					vm.stack[i] = nil
+				}
+				vm.sp = 0
+				vm.stack[0] = Null
 				return nil
 			}
 			for i := frame.basePointer; i < vm.sp; i++ {
@@ -1467,11 +1528,21 @@ func objectsEqualDepth(left, right object.Object, depth int) bool {
 		if l == r {
 			return true
 		}
-		if len(l.Elements) != len(r.Elements) {
+		l.Mu.RLock()
+		lElems := make([]object.Object, len(l.Elements))
+		copy(lElems, l.Elements)
+		l.Mu.RUnlock()
+
+		r.Mu.RLock()
+		rElems := make([]object.Object, len(r.Elements))
+		copy(rElems, r.Elements)
+		r.Mu.RUnlock()
+
+		if len(lElems) != len(rElems) {
 			return false
 		}
-		for i := range l.Elements {
-			if !objectsEqualDepth(l.Elements[i], r.Elements[i], depth+1) {
+		for i := range lElems {
+			if !objectsEqualDepth(lElems[i], rElems[i], depth+1) {
 				return false
 			}
 		}
@@ -1514,14 +1585,24 @@ func objectsEqualDepth(left, right object.Object, depth int) bool {
 			return true
 		}
 		l.Mu.RLock()
+		lPairs := make(map[object.HashKey]object.HashPair, len(l.Pairs))
+		for k, v := range l.Pairs {
+			lPairs[k] = v
+		}
+		l.Mu.RUnlock()
+
 		r.Mu.RLock()
-		defer l.Mu.RUnlock()
-		defer r.Mu.RUnlock()
-		if len(l.Pairs) != len(r.Pairs) {
+		rPairs := make(map[object.HashKey]object.HashPair, len(r.Pairs))
+		for k, v := range r.Pairs {
+			rPairs[k] = v
+		}
+		r.Mu.RUnlock()
+
+		if len(lPairs) != len(rPairs) {
 			return false
 		}
-		for k, pair := range l.Pairs {
-			rPair, ok := r.Pairs[k]
+		for k, pair := range lPairs {
+			rPair, ok := rPairs[k]
 			if !ok {
 				return false
 			}
@@ -1530,8 +1611,14 @@ func objectsEqualDepth(left, right object.Object, depth int) bool {
 			}
 		}
 		return true
+	case *object.Error:
+		return l.Message == right.(*object.Error).Message
+	case *object.Builtin:
+		r := right.(*object.Builtin)
+		return l == r
 	default:
-		return left.Inspect() == right.Inspect()
+		// Reference/handle types (Channel, Closure, Mutex, WaitGroup, Sockets, etc.) use pointer identity.
+		return left == right
 	}
 }
 

@@ -215,6 +215,54 @@ func TestStandaloneBinaryBuildAndRun(t *testing.T) {
 	}
 }
 
+func TestBundleCollidingRelativeModules(t *testing.T) {
+	projectDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(projectDir, "a"), 0755)
+	_ = os.MkdirAll(filepath.Join(projectDir, "b"), 0755)
+
+	helperA := filepath.Join(projectDir, "a", "helper.bmd")
+	helperB := filepath.Join(projectDir, "b", "helper.bmd")
+	modA := filepath.Join(projectDir, "a", "mod.bmd")
+	modB := filepath.Join(projectDir, "b", "mod.bmd")
+	mainFile := filepath.Join(projectDir, "main.bmd")
+
+	srcHA := `let tag = "helper_A";`
+	srcHB := `let tag = "helper_B";`
+	srcMA := `import "./helper.bmd" as h; let val = h.tag;`
+	srcMB := `import "./helper.bmd" as h; let val = h.tag;`
+	mainSrc := `import "./a/mod.bmd" as ma; import "./b/mod.bmd" as mb;`
+
+	importedPaths := map[string]string{
+		"./a/mod.bmd": modA,
+		"./b/mod.bmd": modB,
+		helperA:       helperA,
+		helperB:       helperB,
+	}
+	importedSources := map[string][]byte{
+		modA:    []byte(srcMA),
+		modB:    []byte(srcMB),
+		helperA: []byte(srcHA),
+		helperB: []byte(srcHB),
+	}
+
+	bundle, _, err := BuildBundle(mainFile, mainSrc, importedPaths, importedSources, map[string]*Manifest{})
+	if err != nil {
+		t.Fatalf("BuildBundle failed: %v", err)
+	}
+
+	RegisterActiveBundle(bundle)
+	defer ClearActiveBundle()
+
+	_, fA, okA := ResolveBundleModule("./helper.bmd", "embed:bundle/a")
+	_, fB, okB := ResolveBundleModule("./helper.bmd", "embed:bundle/b")
+	if !okA || !okB || fA == nil || fB == nil {
+		t.Fatalf("failed resolving colliding bundle modules: okA=%t okB=%t", okA, okB)
+	}
+	if !strings.Contains(fA.Content, "helper_A") || !strings.Contains(fB.Content, "helper_B") {
+		t.Fatalf("bundle module collision occurred: A=%q B=%q", fA.Content, fB.Content)
+	}
+}
+
 func execCommand(name string, args ...string) *execCmd {
 	return &execCmd{name: name, args: args}
 }

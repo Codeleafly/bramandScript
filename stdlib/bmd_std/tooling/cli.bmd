@@ -41,6 +41,13 @@ let print_cli_help = fn() {
     println("For interactive REPL help, run " + c_bold("bmd repl") + " and type " + c_bold(":help"));
 };
 
+let resolve_bmd_bin = fn() {
+    if file_exists("./bramand") {
+        return "./bramand";
+    }
+    return "bramand";
+};
+
 let execute_file = fn(filepath, user_args) {
     if filepath == "" || filepath == null {
         println(c_yellow("Usage: bmd run <filename.bmd> [arguments...]"));
@@ -52,14 +59,14 @@ let execute_file = fn(filepath, user_args) {
         return 1;
     }
 
-    // Delegate to native execution engine
-    let cmd = "./bramand run " + filepath;
+    // Delegate to native execution engine with safe argument array (avoids shell word splitting)
+    let cmd_args = ["run", filepath];
     let i = 0;
     while i < len(user_args) {
-        cmd = cmd + " " + user_args[i];
+        push(cmd_args, user_args[i]);
         i = i + 1;
     }
-    let res = exec(cmd);
+    let res = exec(resolve_bmd_bin(), cmd_args);
     if res["stdout"] != "" {
         print(res["stdout"]);
     }
@@ -80,7 +87,7 @@ let execute_bench = fn(bench_file) {
 
     println(c_cyan("✦ Running Benchmark: ") + c_bold(bench_file));
     let t0 = time_ms();
-    let res = exec("./bramand run " + bench_file);
+    let res = exec(resolve_bmd_bin(), ["run", bench_file]);
     let elapsed = time_ms() - t0;
 
     if res["stdout"] != "" {

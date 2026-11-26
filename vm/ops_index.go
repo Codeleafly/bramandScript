@@ -124,12 +124,12 @@ func (vm *VM) executeHashIndex(hash, index object.Object) error {
 	hashObject.Mu.RUnlock()
 	if ok {
 		val := pair.Value
-		if cl, isCl := val.(*object.Closure); isCl {
+		if cl, isCl := val.(*object.Closure); isCl && cl.Fn != nil && cl.Fn.IsMethod {
 			hashObject.Mu.RLock()
 			_, isStruct := hashObject.Pairs[(&object.String{Value: "__struct__"}).HashKey()]
 			hashObject.Mu.RUnlock()
-			if isStruct {
-				cl.Instance = hashObject
+			if isStruct && cl.Instance != hashObject {
+				val = &object.Closure{Fn: cl.Fn, Free: cl.Free, Instance: hashObject}
 			}
 		}
 		return vm.push(val)
@@ -149,8 +149,8 @@ func (vm *VM) executeHashIndex(hash, index object.Object) error {
 					if ok {
 						embedArr.Mu.RUnlock()
 						val := p.Value
-						if cl, isCl := val.(*object.Closure); isCl {
-							cl.Instance = embHash
+						if cl, isCl := val.(*object.Closure); isCl && cl.Fn != nil && cl.Fn.IsMethod && cl.Instance != embHash {
+							val = &object.Closure{Fn: cl.Fn, Free: cl.Free, Instance: embHash}
 						}
 						return vm.push(val)
 					}
