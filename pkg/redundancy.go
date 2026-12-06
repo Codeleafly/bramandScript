@@ -93,11 +93,12 @@ func VerifyZeroRedundancy(projectDirs []string, baseDir ...string) (*RedundancyR
 
 			if err == nil && entrypoint != "" {
 				pkgDir := filepath.Dir(entrypoint)
-				// Verify resolved directory is inside the centralized registry
+				// Verify resolved directory is strictly inside the centralized registry
 				cleanPkgDir := filepath.Clean(pkgDir)
 				cleanRegDir := filepath.Clean(registryDir)
 
-				if !strings.HasPrefix(cleanPkgDir, cleanRegDir) {
+				relReg, relErr := filepath.Rel(cleanRegDir, cleanPkgDir)
+				if relErr != nil || relReg == "." || relReg == ".." || strings.HasPrefix(relReg, ".."+string(filepath.Separator)) || filepath.IsAbs(relReg) {
 					// Package was not resolved from centralized registry!
 					report.ZeroRedundancyVerified = false
 				}

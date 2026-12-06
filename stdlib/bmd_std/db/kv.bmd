@@ -14,18 +14,24 @@ let serialize_wal_entry = fn(op, key, val) {
     return json_stringify(entry);
 };
 
-// Replay WAL log file to rebuild in-memory index
+// Replay WAL log file to rebuild in-memory index (with backup fallback)
 let replay_wal_log = fn(filepath) {
     let index = {};
     if filepath == null || len(filepath) == 0 {
         return index;
     }
-    if file_exists(filepath) != true {
-        return index;
+    let target = filepath;
+    if file_exists(target) != true {
+        let bak_path = filepath + ".bak";
+        if file_exists(bak_path) == true {
+            target = bak_path;
+        } else {
+            return index;
+        }
     }
 
-    let content = read_file(filepath);
-    if content == null || len(content) == 0 {
+    let content = read_file(target);
+    if content == null || type(content) == "ERROR" || len(content) == 0 {
         return index;
     }
 
@@ -35,7 +41,7 @@ let replay_wal_log = fn(filepath) {
         let line = trim(lines[i]);
         if len(line) > 0 {
             let record = json_parse(line);
-            if record != null && record["op"] != null {
+            if record != null && type(record) == "HASH" && record["op"] != null {
                 let op = record["op"];
                 let k = record["k"];
                 if op == "SET" {
@@ -50,13 +56,38 @@ let replay_wal_log = fn(filepath) {
     return index;
 };
 
+let safe_write_wal = fn(filepath, new_content) {
+    let bak_path = filepath + ".bak";
+    let has_bak = false;
+    if file_exists(filepath) == true {
+        let old_content = read_file(filepath);
+        if old_content != null && type(old_content) != "ERROR" {
+            let b_res = write_file(bak_path, old_content);
+            if type(b_res) != "ERROR" {
+                has_bak = true;
+            }
+        }
+    }
+    let w_res = write_file(filepath, new_content);
+    if type(w_res) == "ERROR" {
+        return w_res;
+    }
+    if has_bak && file_exists(bak_path) == true {
+        delete_file(bak_path);
+    }
+    return true;
+};
+
 // KVStore struct
 struct KVStore {
     filepath,
     index,
     is_open,
+    mu,
 
     fn get(key, default_val) {
+        mu.lock();
+        defer mu.unlock();
         let skey = "" + key;
         if index[skey] != null {
             return index[skey];
@@ -65,38 +96,56 @@ struct KVStore {
     }
 
     fn set(key, value) {
+        mu.lock();
+        defer mu.unlock();
         let skey = "" + key;
-        index[skey] = value;
         if filepath != null && len(filepath) > 0 {
-            let line = serialize_wal_entry("SET", skey, value) + "\n";
-            append_file(filepath, line);
+            let serialized = serialize_wal_entry("SET", skey, value);
+            if type(serialized) == "ERROR" {
+                return serialized;
+            }
+            let w_res = append_file(filepath, serialized + "\n");
+            if type(w_res) == "ERROR" {
+                return w_res;
+            }
         }
+        index[skey] = value;
         return value;
     }
 
     fn delete_key(key) {
+        mu.lock();
+        defer mu.unlock();
         let skey = "" + key;
         if index[skey] != null {
-            delete(index, skey);
             if filepath != null && len(filepath) > 0 {
-                let line = serialize_wal_entry("DEL", skey, null) + "\n";
-                append_file(filepath, line);
+                let serialized = serialize_wal_entry("DEL", skey, null);
+                if type(serialized) != "ERROR" {
+                    append_file(filepath, serialized + "\n");
+                }
             }
+            delete(index, skey);
             return true;
         }
         return false;
     }
 
     fn has(key) {
+        mu.lock();
+        defer mu.unlock();
         let skey = "" + key;
         return index[skey] != null;
     }
 
     fn list_keys() {
+        mu.lock();
+        defer mu.unlock();
         return keys(index);
     }
 
     fn list_values() {
+        mu.lock();
+        defer mu.unlock();
         let k_list = keys(index);
         let vals = [];
         let i = 0;
@@ -108,6 +157,8 @@ struct KVStore {
     }
 
     fn entries() {
+        mu.lock();
+        defer mu.unlock();
         let k_list = keys(index);
         let pairs = [];
         let i = 0;
@@ -120,10 +171,14 @@ struct KVStore {
     }
 
     fn count() {
+        mu.lock();
+        defer mu.unlock();
         return len(index);
     }
 
     fn compact() {
+        mu.lock();
+        defer mu.unlock();
         if filepath == null || len(filepath) == 0 {
             return 0;
         }
@@ -133,6 +188,9 @@ struct KVStore {
         while i < len(k_list) {
             let k = k_list[i];
             let line = serialize_wal_entry("SET", k, index[k]);
+            if type(line) == "ERROR" {
+                return line;
+            }
             compacted_lines = compacted_lines + [line];
             i = i + 1;
         }
@@ -140,11 +198,16 @@ struct KVStore {
         if len(compacted_lines) > 0 {
             new_content = join(compacted_lines, "\n") + "\n";
         }
-        write_file(filepath, new_content);
+        let w_res = safe_write_wal(filepath, new_content);
+        if type(w_res) == "ERROR" {
+            return w_res;
+        }
         return len(compacted_lines);
     }
 
     fn recover() {
+        mu.lock();
+        defer mu.unlock();
         if filepath != null && len(filepath) > 0 {
             index = replay_wal_log(filepath);
         }
@@ -152,13 +215,17 @@ struct KVStore {
     }
 
     fn clear() {
+        mu.lock();
+        defer mu.unlock();
         index = {};
         if filepath != null && len(filepath) > 0 {
-            write_file(filepath, "");
+            safe_write_wal(filepath, "");
         }
     }
 
     fn close() {
+        mu.lock();
+        defer mu.unlock();
         is_open = false;
     }
 }
@@ -168,7 +235,7 @@ let open = fn(filepath) {
     if filepath != null && len(filepath) > 0 {
         initial_index = replay_wal_log(filepath);
     }
-    return KVStore(filepath, initial_index, true);
+    return KVStore(filepath, initial_index, true, mutex());
 };
 
 let open_kv = open;

@@ -7,6 +7,8 @@ import (
 	"bramandscript/object"
 )
 
+const maxChannelCapacity = 1000000
+
 func init() {
 	RegisterBuiltin("chan", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
@@ -15,6 +17,9 @@ func init() {
 				if intObj, ok := args[0].(*object.Integer); ok {
 					if intObj.Value < 0 {
 						return &object.Error{Message: "channel capacity cannot be negative"}
+					}
+					if intObj.Value > maxChannelCapacity {
+						return &object.Error{Message: fmt.Sprintf("channel capacity exceeds maximum (%d)", maxChannelCapacity)}
 					}
 					capacity = int(intObj.Value)
 				} else {
@@ -70,6 +75,10 @@ func init() {
 				ms = int64(arg.Value)
 			default:
 				return &object.Error{Message: fmt.Sprintf("argument to `sleep` must be number, got %s", args[0].Type())}
+			}
+			const maxSleepMs = 86400 * 1000 * 365 // 1 year cap to prevent time.Duration overflow
+			if ms > maxSleepMs {
+				ms = maxSleepMs
 			}
 			if ms > 0 {
 				time.Sleep(time.Duration(ms) * time.Millisecond)

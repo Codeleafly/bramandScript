@@ -10,23 +10,25 @@ let starts_with = fn(s, prefix) {
     return slice(s, 0, len(prefix)) == prefix;
 };
 
-// Parses a ws:// or wss:// URL into scheme, host, port, and path components.
+let MAX_HANDSHAKE_BYTES = 65536;
+
+// Parses a ws:// or wss:// URL into scheme, host, port, and path components (supports IPv6 [::1]:port).
 let parse_ws_url = fn(url) {
     let scheme = "ws";
-    let rest = url;
-    if (starts_with(url, "ws://")) {
+    let rest = trim(str(url));
+    if (starts_with(rest, "ws://")) {
         scheme = "ws";
-        rest = slice(url, 5, len(url));
-    } else if (starts_with(url, "wss://")) {
+        rest = slice(rest, 5, len(rest));
+    } else if (starts_with(rest, "wss://")) {
         scheme = "wss";
-        rest = slice(url, 6, len(url));
+        rest = slice(rest, 6, len(rest));
     }
 
-    let slash_idx = -1;
+    let split_idx = -1;
     let i = 0;
     while (i < len(rest)) {
-        if (rest[i] == "/") {
-            slash_idx = i;
+        if (rest[i] == "/" || rest[i] == "?") {
+            split_idx = i;
             break;
         }
         i = i + 1;
@@ -34,9 +36,13 @@ let parse_ws_url = fn(url) {
 
     let host_port = rest;
     let path = "/";
-    if (slash_idx >= 0) {
-        host_port = slice(rest, 0, slash_idx);
-        path = slice(rest, slash_idx, len(rest));
+    if (split_idx >= 0) {
+        host_port = slice(rest, 0, split_idx);
+        if (rest[split_idx] == "?") {
+            path = "/" + slice(rest, split_idx, len(rest));
+        } else {
+            path = slice(rest, split_idx, len(rest));
+        }
     }
 
     let host = host_port;
@@ -45,19 +51,43 @@ let parse_ws_url = fn(url) {
         port = 443;
     }
 
-    let colon_idx = -1;
-    let ci = 0;
-    while (ci < len(host_port)) {
-        if (host_port[ci] == ":") {
-            colon_idx = ci;
-            break;
+    if (len(host_port) > 0 && host_port[0] == "[") {
+        let close_br = -1;
+        let bi = 1;
+        while (bi < len(host_port)) {
+            if (host_port[bi] == "]") {
+                close_br = bi;
+                break;
+            }
+            bi = bi + 1;
         }
-        ci = ci + 1;
-    }
+        if (close_br > 0) {
+            host = slice(host_port, 1, close_br);
+            if (close_br + 1 < len(host_port) && host_port[close_br + 1] == ":") {
+                let p_num = int(slice(host_port, close_br + 2, len(host_port)));
+                if (type(p_num) == "INTEGER") {
+                    port = p_num;
+                }
+            }
+        }
+    } else {
+        let colon_idx = -1;
+        let ci = 0;
+        while (ci < len(host_port)) {
+            if (host_port[ci] == ":") {
+                colon_idx = ci;
+                break;
+            }
+            ci = ci + 1;
+        }
 
-    if (colon_idx >= 0) {
-        host = slice(host_port, 0, colon_idx);
-        port = int(slice(host_port, colon_idx + 1, len(host_port)));
+        if (colon_idx >= 0) {
+            host = slice(host_port, 0, colon_idx);
+            let p_num = int(slice(host_port, colon_idx + 1, len(host_port)));
+            if (type(p_num) == "INTEGER") {
+                port = p_num;
+            }
+        }
     }
 
     return {
@@ -65,6 +95,7 @@ let parse_ws_url = fn(url) {
         "host": host,
         "port": port,
         "path": path,
+        "host_port": host_port,
         "is_tls": scheme == "wss"
     };
 };
@@ -72,11 +103,15 @@ let parse_ws_url = fn(url) {
 // Connects to a remote WebSocket server via TCP and negotiates RFC 6455 upgrade.
 let connect = fn(url, on_open = null) {
     let parsed_url = parse_ws_url(url);
-    let target_addr = parsed_url["host"] + ":" + str(parsed_url["port"]);
+    let dial_host = parsed_url["host"];
+    if (contains(dial_host, ":") && !starts_with(dial_host, "[")) {
+        dial_host = "[" + dial_host + "]";
+    }
+    let target_addr = dial_host + ":" + str(parsed_url["port"]);
 
     let raw_conn = null;
     if (parsed_url["is_tls"]) {
-        raw_conn = tls_dial(target_addr);
+        raw_conn = tls_dial(target_addr, parsed_url["host"]);
     } else {
         raw_conn = net_dial_tcp(target_addr);
     }
@@ -89,7 +124,7 @@ let connect = fn(url, on_open = null) {
     tcp_set_timeout(raw_conn, 10000);
 
     let client_key = handshake.generate_client_key();
-    let host_header = parsed_url["host"];
+    let host_header = dial_host;
     if ((parsed_url["scheme"] == "ws" && parsed_url["port"] != 80) ||
         (parsed_url["scheme"] == "wss" && parsed_url["port"] != 443)) {
         host_header = host_header + ":" + str(parsed_url["port"]);
@@ -109,6 +144,10 @@ let connect = fn(url, on_open = null) {
     }
 
     while (!contains(raw_res, "\r\n\r\n") && !contains(raw_res, "\n\n")) {
+        if (len(bytes(raw_res)) > MAX_HANDSHAKE_BYTES) {
+            tcp_close(raw_conn);
+            return null;
+        }
         let chunk = tcp_read(raw_conn, 4096);
         if (chunk == null || type(chunk) == "ERROR" || len(chunk) == 0) {
             break;
@@ -116,14 +155,42 @@ let connect = fn(url, on_open = null) {
         raw_res = raw_res + chunk;
     }
 
-    let parsed_hs = handshake.parse_handshake_response(raw_res);
-    if (!parsed_hs["valid"] || parsed_hs["status"] != 101) {
+    let raw_bytes = bytes(raw_res);
+    let sep_idx = -1;
+    let sep_len = 4;
+    let i = 0;
+    while (i <= len(raw_bytes) - 4) {
+        if (raw_bytes[i] == 13 && raw_bytes[i+1] == 10 && raw_bytes[i+2] == 13 && raw_bytes[i+3] == 10) {
+            sep_idx = i;
+            sep_len = 4;
+            break;
+        }
+        i = i + 1;
+    }
+    if (sep_idx < 0) {
+        i = 0;
+        while (i <= len(raw_bytes) - 2) {
+            if (raw_bytes[i] == 10 && raw_bytes[i+1] == 10) {
+                sep_idx = i;
+                sep_len = 2;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+
+    if (sep_idx > MAX_HANDSHAKE_BYTES || (sep_idx < 0 && len(raw_bytes) > MAX_HANDSHAKE_BYTES)) {
         tcp_close(raw_conn);
         return null;
     }
 
-    let expected_accept = handshake.compute_accept_key(client_key);
-    if (parsed_hs["accept_key"] != expected_accept) {
+    let hdr_str = raw_res;
+    if (sep_idx >= 0) {
+        hdr_str = slice(raw_bytes, 0, sep_idx).to_string();
+    }
+
+    let parsed_hs = handshake.parse_handshake_response(hdr_str, client_key);
+    if (!parsed_hs["valid"]) {
         tcp_close(raw_conn);
         return null;
     }
@@ -133,20 +200,9 @@ let connect = fn(url, on_open = null) {
 
     let ws = connection.WebSocket(raw_conn, false);
 
-    // If leftover bytes were read beyond HTTP headers, place them in WebSocket buffer
-    let double_nl = "\r\n\r\n";
-    let sep_idx = -1;
-    let i = 0;
-    while (i <= len(raw_res) - 4) {
-        if (raw_res[i] == "\r" && raw_res[i+1] == "\n" && raw_res[i+2] == "\r" && raw_res[i+3] == "\n") {
-            sep_idx = i;
-            break;
-        }
-        i = i + 1;
-    }
-    if (sep_idx >= 0 && len(raw_res) > sep_idx + 4) {
-        let leftover = slice(raw_res, sep_idx + 4, len(raw_res));
-        ws["buffer"] = bytes(leftover);
+    // Preserve leftover binary frame bytes without UTF-8 corruption
+    if (sep_idx >= 0 && len(raw_bytes) > sep_idx + sep_len) {
+        ws["buffer"] = slice(raw_bytes, sep_idx + sep_len, len(raw_bytes));
     }
 
     ws.start_reader();

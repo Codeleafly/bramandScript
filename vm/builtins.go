@@ -17,9 +17,70 @@ var (
 	builtinRegistryMu sync.RWMutex
 
 	programArgs     = []string{}
+	programArgsMu   sync.RWMutex
 	stdinReader     = bufio.NewReader(os.Stdin)
 	stdinReaderLock sync.Mutex
 )
+
+func vmCheckPermission(vmCtx any, perm PermissionType) error {
+	if v, ok := vmCtx.(*VM); ok && v != nil {
+		return v.CheckPermission(perm)
+	}
+	return CheckPermission(perm)
+}
+
+func vmExecuteCallable(vmCtx any, callable object.Object, args ...object.Object) (object.Object, error) {
+	if v, ok := vmCtx.(*VM); ok && v != nil {
+		return v.ExecuteCallable(callable, args...)
+	}
+	return ExecuteCallable(callable, args...)
+}
+
+func snapshotExecutionVM(vmCtx any) *VM {
+	if v, ok := vmCtx.(*VM); ok && v != nil {
+		return v.SnapshotExecutionContext()
+	}
+	return nil
+}
+
+func mergeExecutionSnapshots(base, current *VM) *VM {
+	if current == nil {
+		return base
+	}
+	if base == nil {
+		return current
+	}
+	seen := make(map[*object.PackageContract]bool)
+	var merged []*object.PackageContract
+	for _, c := range current.activeContracts {
+		if c != nil && !seen[c] {
+			seen[c] = true
+			merged = append(merged, c)
+		}
+	}
+	for _, c := range base.activeContracts {
+		if c != nil && !seen[c] {
+			seen[c] = true
+			merged = append(merged, c)
+		}
+	}
+	cloneVM := *current
+	cloneVM.activeContracts = merged
+	return &cloneVM
+}
+
+func inBoundsOffset(offset, width, length int64) bool {
+	return offset >= 0 && width >= 0 && length >= width && offset <= length-width
+}
+
+func newVMBuiltin(fn func(vmCtx any, args ...object.Object) object.Object) *object.Builtin {
+	return &object.Builtin{
+		FnVM: fn,
+		Fn: func(args ...object.Object) object.Object {
+			return fn(GetActiveVM(), args...)
+		},
+	}
+}
 
 // RegisterBuiltin registers a single builtin function into the global VM registry.
 func RegisterBuiltin(name string, b *object.Builtin) {
@@ -64,12 +125,16 @@ func GetBuiltin(name string) *object.Builtin {
 
 // SetProgramArgs configures argv / args accessible from BramandScript.
 func SetProgramArgs(args []string) {
+	programArgsMu.Lock()
+	defer programArgsMu.Unlock()
 	programArgs = make([]string, len(args))
 	copy(programArgs, args)
 }
 
 // GetProgramArgs retrieves a copy of current program args.
 func GetProgramArgs() []string {
+	programArgsMu.RLock()
+	defer programArgsMu.RUnlock()
 	res := make([]string, len(programArgs))
 	copy(res, programArgs)
 	return res
@@ -220,8 +285,9 @@ func init() {
 		},
 		"args": {
 			Fn: func(args ...object.Object) object.Object {
-				elements := make([]object.Object, len(programArgs))
-				for i, a := range programArgs {
+				curArgs := GetProgramArgs()
+				elements := make([]object.Object, len(curArgs))
+				for i, a := range curArgs {
 					elements[i] = &object.String{Value: a}
 				}
 				return &object.Array{Elements: elements}
@@ -229,8 +295,9 @@ func init() {
 		},
 		"argv": {
 			Fn: func(args ...object.Object) object.Object {
-				elements := make([]object.Object, len(programArgs))
-				for i, a := range programArgs {
+				curArgs := GetProgramArgs()
+				elements := make([]object.Object, len(curArgs))
+				for i, a := range curArgs {
 					elements[i] = &object.String{Value: a}
 				}
 				return &object.Array{Elements: elements}

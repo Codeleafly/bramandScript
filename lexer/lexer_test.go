@@ -329,3 +329,104 @@ func TestEnterpriseTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestLexerAuditEdgeCases(t *testing.T) {
+	t.Run("EmptyRadixPrefixesEmitIllegal", func(t *testing.T) {
+		inputs := []struct {
+			src string
+			lit string
+		}{
+			{"0x", "0x"},
+			{"0X", "0X"},
+			{"0b", "0b"},
+			{"0B", "0B"},
+			{"0o", "0o"},
+			{"0O", "0O"},
+			{"let a = 0x;", "0x"},
+		}
+		for _, tc := range inputs {
+			l := New(tc.src)
+			var foundIllegal *token.Token
+			for {
+				tok := l.NextToken()
+				if tok.Type == token.ILLEGAL {
+					foundIllegal = &tok
+					break
+				}
+				if tok.Type == token.EOF {
+					break
+				}
+			}
+			if foundIllegal == nil || foundIllegal.Literal != tc.lit {
+				t.Fatalf("input %q: expected ILLEGAL %q, got %+v", tc.src, tc.lit, foundIllegal)
+			}
+		}
+
+		// Valid prefixed numbers still work
+		l := New("0xff 0b1010 0o755")
+		expected := []string{"0xff", "0b1010", "0o755"}
+		for _, want := range expected {
+			tok := l.NextToken()
+			if tok.Type != token.INT || tok.Literal != want {
+				t.Fatalf("expected INT %q, got %+v", want, tok)
+			}
+		}
+	})
+
+	t.Run("BackslashNewlineLineColTrackingInStrings", func(t *testing.T) {
+		src := "let s = \"hello\\\nworld\";\nlet f = f\"hi\\\nthere\";\nlet y = 1;"
+		l := New(src)
+		var tokens []token.Token
+		for {
+			tok := l.NextToken()
+			tokens = append(tokens, tok)
+			if tok.Type == token.EOF {
+				break
+			}
+		}
+		var yTok token.Token
+		for _, tok := range tokens {
+			if tok.Type == token.IDENT && tok.Literal == "y" {
+				yTok = tok
+				break
+			}
+		}
+		if yTok.Line != 5 || yTok.Col != 5 {
+			t.Fatalf("expected 'y' at line 5, col 5, got line %d, col %d (all=%+v)", yTok.Line, yTok.Col, tokens)
+		}
+	})
+
+	t.Run("UnterminatedBlockCommentLineCol", func(t *testing.T) {
+		src := "let x = 1;\n  /* unclosed\n  line 3\n"
+		l := New(src)
+		for {
+			tok := l.NextToken()
+			if tok.Type == token.ILLEGAL {
+				if tok.Line != 2 || tok.Col != 3 {
+					t.Fatalf("expected unterminated block comment at line 2, col 3, got line %d, col %d", tok.Line, tok.Col)
+				}
+				return
+			}
+			if tok.Type == token.EOF {
+				t.Fatal("expected ILLEGAL token for unterminated block comment")
+			}
+		}
+	})
+
+	t.Run("NestedFormatAndBacktickStrings", func(t *testing.T) {
+		src := "f\"outer {`inner ${\"q\"}`} end\"; f\"ok {'}'}\";"
+		l := New(src)
+		tok1 := l.NextToken()
+		if tok1.Type != token.FORMAT_STRING {
+			t.Fatalf("expected FORMAT_STRING, got %+v", tok1)
+		}
+		semi := l.NextToken()
+		if semi.Type != token.SEMICOLON {
+			t.Fatalf("expected SEMICOLON after first f-string, got %+v", semi)
+		}
+		tok2 := l.NextToken()
+		if tok2.Type != token.FORMAT_STRING {
+			t.Fatalf("expected second FORMAT_STRING (single quote inside {} must not swallow }), got %+v", tok2)
+		}
+	})
+}

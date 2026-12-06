@@ -4,9 +4,29 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"strings"
 
 	"bramandscript/object"
 )
+
+func floatToIntOrError(v float64, fnName string) object.Object {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return &object.Error{Message: fmt.Sprintf("%s cannot convert NaN or Inf to integer", fnName)}
+	}
+	if v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
+		return &object.Integer{Value: int64(v)}
+	}
+	bf := new(big.Float).SetFloat64(v)
+	bi, _ := bf.Int(nil)
+	return &object.BigInt{Value: bi}
+}
+
+func numberFromFloat(v float64) object.Object {
+	if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= -9223372036854775808.0 && v < 9223372036854775808.0 && math.Floor(v) == v {
+		return &object.Integer{Value: int64(v)}
+	}
+	return &object.Float{Value: v}
+}
 
 func init() {
 	bigIntBuiltin := &object.Builtin{
@@ -18,8 +38,19 @@ func init() {
 			case *object.Integer:
 				return &object.BigInt{Value: big.NewInt(a.Value)}
 			case *object.String:
+				s := strings.TrimSpace(a.Value)
+				base := 10
+				clean := s
+				if strings.HasPrefix(clean, "+") || strings.HasPrefix(clean, "-") {
+					clean = clean[1:]
+				}
+				if strings.HasPrefix(clean, "0x") || strings.HasPrefix(clean, "0X") ||
+					strings.HasPrefix(clean, "0b") || strings.HasPrefix(clean, "0B") ||
+					strings.HasPrefix(clean, "0o") || strings.HasPrefix(clean, "0O") {
+					base = 0
+				}
 				bi := new(big.Int)
-				bi, ok := bi.SetString(a.Value, 0)
+				bi, ok := bi.SetString(s, base)
 				if !ok {
 					return &object.Error{Message: fmt.Sprintf("invalid string for big_int: %q", a.Value)}
 				}
@@ -40,29 +71,44 @@ func init() {
 			}
 			prec := uint(128)
 			if len(args) == 2 {
-				if p, ok := args[1].(*object.Integer); ok && p.Value > 0 {
-					prec = uint(p.Value)
+				p, ok := args[1].(*object.Integer)
+				if !ok {
+					return &object.Error{Message: fmt.Sprintf("big_float precision must be INTEGER, got %s", args[1].Type())}
 				}
+				if p.Value <= 0 || p.Value > (1<<20) {
+					return &object.Error{Message: fmt.Sprintf("big_float precision out of range (1..1048576): %d", p.Value)}
+				}
+				prec = uint(p.Value)
 			}
 			bf := new(big.Float).SetPrec(prec)
 			switch a := args[0].(type) {
 			case *object.Float:
+				if math.IsNaN(a.Value) || math.IsInf(a.Value, 0) {
+					return &object.Error{Message: "cannot create big_float from NaN or Inf"}
+				}
 				bf.SetFloat64(a.Value)
 				return &object.BigFloat{Value: bf}
 			case *object.Integer:
 				bf.SetInt64(a.Value)
 				return &object.BigFloat{Value: bf}
 			case *object.String:
-				bf, ok := bf.SetString(a.Value)
-				if !ok {
+				parsed, ok := bf.SetString(strings.TrimSpace(a.Value))
+				if !ok || parsed.IsInf() {
 					return &object.Error{Message: fmt.Sprintf("invalid string for big_float: %q", a.Value)}
 				}
-				return &object.BigFloat{Value: bf}
+				return &object.BigFloat{Value: parsed}
 			case *object.BigInt:
+				if a.Value == nil {
+					return &object.Error{Message: "nil big_int value"}
+				}
 				bf.SetInt(a.Value)
 				return &object.BigFloat{Value: bf}
 			case *object.BigFloat:
-				return &object.BigFloat{Value: new(big.Float).Copy(a.Value)}
+				if a.Value == nil || a.Value.IsInf() {
+					return &object.Error{Message: "cannot copy nil or Inf big_float"}
+				}
+				cp := new(big.Float).SetPrec(prec).Set(a.Value)
+				return &object.BigFloat{Value: cp}
 			default:
 				return &object.Error{Message: fmt.Sprintf("cannot convert %s to big_float", args[0].Type())}
 			}
@@ -75,7 +121,11 @@ func init() {
 			var elements []float64
 			if len(args) == 1 {
 				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
+					arr.Mu.RLock()
+					elemsCopy := make([]object.Object, len(arr.Elements))
+					copy(elemsCopy, arr.Elements)
+					arr.Mu.RUnlock()
+					for _, el := range elemsCopy {
 						v, ok := toFloat(el)
 						if !ok {
 							return &object.Error{Message: fmt.Sprintf("vector elements must be numbers, got %s", el.Type())}
@@ -110,24 +160,34 @@ func init() {
 				if !ok {
 					return &object.Error{Message: fmt.Sprintf("argument to `matrix` must be 2D array, got %s", args[0].Type())}
 				}
-				rows := len(arr.Elements)
+				arr.Mu.RLock()
+				rowsCopy := make([]object.Object, len(arr.Elements))
+				copy(rowsCopy, arr.Elements)
+				arr.Mu.RUnlock()
+
+				rows := len(rowsCopy)
 				if rows == 0 {
 					return object.NewMatrix(0, 0)
 				}
 				cols := -1
 				var data [][]float64
-				for r, rowObj := range arr.Elements {
+				for r, rowObj := range rowsCopy {
 					rowArr, ok := rowObj.(*object.Array)
 					if !ok {
 						return &object.Error{Message: fmt.Sprintf("row %d of matrix must be array, got %s", r, rowObj.Type())}
 					}
+					rowArr.Mu.RLock()
+					rowElems := make([]object.Object, len(rowArr.Elements))
+					copy(rowElems, rowArr.Elements)
+					rowArr.Mu.RUnlock()
+
 					if cols == -1 {
-						cols = len(rowArr.Elements)
-					} else if len(rowArr.Elements) != cols {
+						cols = len(rowElems)
+					} else if len(rowElems) != cols {
 						return &object.Error{Message: fmt.Sprintf("inconsistent row length in matrix at row %d", r)}
 					}
 					var rowData []float64
-					for _, el := range rowArr.Elements {
+					for _, el := range rowElems {
 						v, ok := toFloat(el)
 						if !ok {
 							return &object.Error{Message: fmt.Sprintf("matrix elements must be numbers, got %s", el.Type())}
@@ -143,14 +203,24 @@ func init() {
 				if !ok1 || !ok2 {
 					return &object.Error{Message: "matrix dimensions must be integers"}
 				}
+				if rObj.Value < 0 || cObj.Value < 0 {
+					return &object.Error{Message: fmt.Sprintf("matrix dimensions cannot be negative: (%d, %d)", rObj.Value, cObj.Value)}
+				}
+				if rObj.Value > 0 && cObj.Value > 10000000/rObj.Value {
+					return &object.Error{Message: "matrix dimensions exceed maximum allowed size"}
+				}
 				m := object.NewMatrix(int(rObj.Value), int(cObj.Value))
 				if len(args) >= 3 {
 					if arr, ok := args[2].(*object.Array); ok {
+						arr.Mu.RLock()
+						elemsCopy := make([]object.Object, len(arr.Elements))
+						copy(elemsCopy, arr.Elements)
+						arr.Mu.RUnlock()
 						idx := 0
 						for i := 0; i < m.Rows; i++ {
 							for j := 0; j < m.Cols; j++ {
-								if idx < len(arr.Elements) {
-									if f, ok := toFloat(arr.Elements[idx]); ok {
+								if idx < len(elemsCopy) {
+									if f, ok := toFloat(elemsCopy[idx]); ok {
 										m.Data[i][j] = f
 									}
 									idx++
@@ -469,6 +539,9 @@ func init() {
 			}
 			switch a := args[0].(type) {
 			case *object.Integer:
+				if a.Value == math.MinInt64 {
+					return &object.BigInt{Value: new(big.Int).Abs(big.NewInt(a.Value))}
+				}
 				if a.Value < 0 {
 					return &object.Integer{Value: -a.Value}
 				}
@@ -476,8 +549,14 @@ func init() {
 			case *object.Float:
 				return &object.Float{Value: math.Abs(a.Value)}
 			case *object.BigInt:
+				if a.Value == nil {
+					return &object.BigInt{Value: big.NewInt(0)}
+				}
 				return a.Abs()
 			case *object.BigFloat:
+				if a.Value == nil {
+					return &object.BigFloat{Value: new(big.Float)}
+				}
 				return a.Abs()
 			default:
 				return &object.Error{Message: fmt.Sprintf("argument to `abs` must be number, got %s", args[0].Type())}
@@ -494,7 +573,7 @@ func init() {
 			if !ok {
 				return &object.Error{Message: fmt.Sprintf("argument to `floor` must be number, got %s", args[0].Type())}
 			}
-			return &object.Integer{Value: int64(math.Floor(val))}
+			return floatToIntOrError(math.Floor(val), "floor")
 		},
 	})
 
@@ -507,7 +586,7 @@ func init() {
 			if !ok {
 				return &object.Error{Message: fmt.Sprintf("argument to `ceil` must be number, got %s", args[0].Type())}
 			}
-			return &object.Integer{Value: int64(math.Ceil(val))}
+			return floatToIntOrError(math.Ceil(val), "ceil")
 		},
 	})
 
@@ -520,7 +599,7 @@ func init() {
 			if !ok {
 				return &object.Error{Message: fmt.Sprintf("argument to `round` must be number, got %s", args[0].Type())}
 			}
-			return &object.Integer{Value: int64(math.Round(val))}
+			return floatToIntOrError(math.Round(val), "round")
 		},
 	})
 
@@ -533,7 +612,7 @@ func init() {
 			if !ok {
 				return &object.Error{Message: fmt.Sprintf("argument to `trunc` must be number, got %s", args[0].Type())}
 			}
-			return &object.Integer{Value: int64(math.Trunc(val))}
+			return floatToIntOrError(math.Trunc(val), "trunc")
 		},
 	})
 
@@ -568,7 +647,11 @@ func init() {
 			var nums []float64
 			if len(args) == 1 {
 				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
+					arr.Mu.RLock()
+					elems := make([]object.Object, len(arr.Elements))
+					copy(elems, arr.Elements)
+					arr.Mu.RUnlock()
+					for _, el := range elems {
 						v, ok := toFloat(el)
 						if !ok {
 							return &object.Error{Message: "elements must be numbers"}
@@ -592,14 +675,14 @@ func init() {
 			}
 			minVal := nums[0]
 			for _, n := range nums[1:] {
+				if math.IsNaN(n) {
+					return &object.Float{Value: n}
+				}
 				if n < minVal {
 					minVal = n
 				}
 			}
-			if math.Floor(minVal) == minVal {
-				return &object.Integer{Value: int64(minVal)}
-			}
-			return &object.Float{Value: minVal}
+			return numberFromFloat(minVal)
 		},
 	})
 
@@ -608,7 +691,11 @@ func init() {
 			var nums []float64
 			if len(args) == 1 {
 				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
+					arr.Mu.RLock()
+					elems := make([]object.Object, len(arr.Elements))
+					copy(elems, arr.Elements)
+					arr.Mu.RUnlock()
+					for _, el := range elems {
 						v, ok := toFloat(el)
 						if !ok {
 							return &object.Error{Message: "elements must be numbers"}
@@ -632,14 +719,14 @@ func init() {
 			}
 			maxVal := nums[0]
 			for _, n := range nums[1:] {
+				if math.IsNaN(n) {
+					return &object.Float{Value: n}
+				}
 				if n > maxVal {
 					maxVal = n
 				}
 			}
-			if math.Floor(maxVal) == maxVal {
-				return &object.Integer{Value: int64(maxVal)}
-			}
-			return &object.Float{Value: maxVal}
+			return numberFromFloat(maxVal)
 		},
 	})
 

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -13,6 +14,8 @@ import (
 
 	"bramandscript/object"
 )
+
+const maxStructSize = 64 << 20 // 64 MB cap
 
 // Helper: parse struct format item
 type structField struct {
@@ -54,7 +57,10 @@ func parseStructFormat(fmtStr string) (binary.ByteOrder, []structField, error) {
 			for idx < len(runes) && unicode.IsDigit(runes[idx]) {
 				idx++
 			}
-			n, _ := strconv.Atoi(string(runes[numStart:idx]))
+			n, err := strconv.Atoi(string(runes[numStart:idx]))
+			if err != nil || n < 0 || n > maxStructSize {
+				return nil, nil, fmt.Errorf("struct repeat count out of bounds")
+			}
 			if idx >= len(runes) {
 				return nil, nil, fmt.Errorf("format ends with count without type")
 			}
@@ -257,8 +263,11 @@ func init() {
 
 			for _, f := range fields {
 				if f.typeChar == 's' {
+					if f.count > reader.Len() {
+						return &object.Error{Message: fmt.Sprintf("struct_unpack read error: need %d bytes, have %d", f.count, reader.Len())}
+					}
 					strBytes := make([]byte, f.count)
-					_, err := reader.Read(strBytes)
+					_, err := io.ReadFull(reader, strBytes)
 					if err != nil {
 						return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
 					}
@@ -273,19 +282,27 @@ func init() {
 					switch f.typeChar {
 					case 'b':
 						var val int8
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'B':
 						var val uint8
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'c':
 						var val byte
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.String{Value: string([]byte{val})})
 					case '?':
 						var val byte
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						if val != 0 {
 							results = append(results, True)
 						} else {
@@ -293,35 +310,51 @@ func init() {
 						}
 					case 'h':
 						var val int16
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'H':
 						var val uint16
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'i', 'l':
 						var val int32
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'I', 'L':
 						var val uint32
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'q':
 						var val int64
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: val})
 					case 'Q':
 						var val uint64
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Integer{Value: int64(val)})
 					case 'f':
 						var val float32
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Float{Value: float64(val)})
 					case 'd':
 						var val float64
-						_ = binary.Read(reader, order, &val)
+						if err := binary.Read(reader, order, &val); err != nil {
+							return &object.Error{Message: fmt.Sprintf("struct_unpack read error: %v", err)}
+						}
 						results = append(results, &object.Float{Value: val})
 					default:
 						return &object.Error{Message: fmt.Sprintf("unsupported format character '%c'", f.typeChar)}
@@ -591,14 +624,47 @@ func init() {
 				}
 			}
 
-			target.Mu.Lock()
-			defer target.Mu.Unlock()
+			if target == source {
+				target.Mu.Lock()
+				defer target.Mu.Unlock()
+
+				sLen := int64(len(target.Value))
+				tLen := sLen
+
+				if sEnd < 0 || sEnd > sLen {
+					sEnd = sLen
+				}
+				if sStart < 0 {
+					sStart = 0
+				}
+				if sStart > sLen {
+					sStart = sLen
+				}
+				if sEnd < sStart {
+					sEnd = sStart
+				}
+
+				if tStart < 0 {
+					tStart = 0
+				}
+				if tStart > tLen {
+					tStart = tLen
+				}
+
+				toCopy := sEnd - sStart
+				avail := tLen - tStart
+				if toCopy > avail {
+					toCopy = avail
+				}
+				if toCopy <= 0 {
+					return &object.Integer{Value: 0}
+				}
+				n := copy(target.Value[tStart:], target.Value[sStart:sStart+toCopy])
+				return &object.Integer{Value: int64(n)}
+			}
+
 			source.Mu.RLock()
-			defer source.Mu.RUnlock()
-
 			sLen := int64(len(source.Value))
-			tLen := int64(len(target.Value))
-
 			if sEnd < 0 || sEnd > sLen {
 				sEnd = sLen
 			}
@@ -611,7 +677,18 @@ func init() {
 			if sEnd < sStart {
 				sEnd = sStart
 			}
+			srcLen := sEnd - sStart
+			var srcChunk []byte
+			if srcLen > 0 {
+				srcChunk = make([]byte, srcLen)
+				copy(srcChunk, source.Value[sStart:sEnd])
+			}
+			source.Mu.RUnlock()
 
+			target.Mu.Lock()
+			defer target.Mu.Unlock()
+
+			tLen := int64(len(target.Value))
 			if tStart < 0 {
 				tStart = 0
 			}
@@ -619,7 +696,7 @@ func init() {
 				tStart = tLen
 			}
 
-			toCopy := sEnd - sStart
+			toCopy := int64(len(srcChunk))
 			avail := tLen - tStart
 			if toCopy > avail {
 				toCopy = avail
@@ -627,7 +704,7 @@ func init() {
 			if toCopy <= 0 {
 				return &object.Integer{Value: 0}
 			}
-			n := copy(target.Value[tStart:], source.Value[sStart:sStart+toCopy])
+			n := copy(target.Value[tStart:], srcChunk[:toCopy])
 			return &object.Integer{Value: int64(n)}
 		},
 	})
@@ -859,11 +936,20 @@ func init() {
 			if err2 != nil {
 				return &object.Error{Message: fmt.Sprintf("buf2: %v", err2)}
 			}
+			if b1 == b2 {
+				return &object.Integer{Value: 0}
+			}
 			b1.Mu.RLock()
-			defer b1.Mu.RUnlock()
+			v1 := make([]byte, len(b1.Value))
+			copy(v1, b1.Value)
+			b1.Mu.RUnlock()
+
 			b2.Mu.RLock()
-			defer b2.Mu.RUnlock()
-			res := bytes.Compare(b1.Value, b2.Value)
+			v2 := make([]byte, len(b2.Value))
+			copy(v2, b2.Value)
+			b2.Mu.RUnlock()
+
+			res := bytes.Compare(v1, v2)
 			return &object.Integer{Value: int64(res)}
 		},
 	})
@@ -1024,7 +1110,7 @@ func readUint16(args []object.Object, order binary.ByteOrder, name string) objec
 	b.Mu.RLock()
 	defer b.Mu.RUnlock()
 	offset := off.Value
-	if offset < 0 || offset+2 > int64(len(b.Value)) {
+	if !inBoundsOffset(offset, 2, int64(len(b.Value))) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, len(b.Value))}
 	}
 	val := order.Uint16(b.Value[offset:])
@@ -1049,10 +1135,10 @@ func writeUint16(args []object.Object, order binary.ByteOrder, name string) obje
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	l := int64(len(b.Value))
-	if (offset < 0 || offset+2 > l) && (val >= 0 && val+2 <= l) {
+	if !inBoundsOffset(offset, 2, l) && inBoundsOffset(val, 2, l) {
 		val, offset = offset, val
 	}
-	if offset < 0 || offset+2 > l {
+	if !inBoundsOffset(offset, 2, l) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, l)}
 	}
 	order.PutUint16(b.Value[offset:], uint16(val))
@@ -1074,7 +1160,7 @@ func readUint32(args []object.Object, order binary.ByteOrder, name string) objec
 	b.Mu.RLock()
 	defer b.Mu.RUnlock()
 	offset := off.Value
-	if offset < 0 || offset+4 > int64(len(b.Value)) {
+	if !inBoundsOffset(offset, 4, int64(len(b.Value))) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, len(b.Value))}
 	}
 	val := order.Uint32(b.Value[offset:])
@@ -1099,10 +1185,10 @@ func writeUint32(args []object.Object, order binary.ByteOrder, name string) obje
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	l := int64(len(b.Value))
-	if (offset < 0 || offset+4 > l) && (val >= 0 && val+4 <= l) {
+	if !inBoundsOffset(offset, 4, l) && inBoundsOffset(val, 4, l) {
 		val, offset = offset, val
 	}
-	if offset < 0 || offset+4 > l {
+	if !inBoundsOffset(offset, 4, l) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, l)}
 	}
 	order.PutUint32(b.Value[offset:], uint32(val))
@@ -1124,7 +1210,7 @@ func readInt32(args []object.Object, order binary.ByteOrder, name string) object
 	b.Mu.RLock()
 	defer b.Mu.RUnlock()
 	offset := off.Value
-	if offset < 0 || offset+4 > int64(len(b.Value)) {
+	if !inBoundsOffset(offset, 4, int64(len(b.Value))) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, len(b.Value))}
 	}
 	val := int32(order.Uint32(b.Value[offset:]))
@@ -1149,10 +1235,10 @@ func writeInt32(args []object.Object, order binary.ByteOrder, name string) objec
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	l := int64(len(b.Value))
-	if (offset < 0 || offset+4 > l) && (val >= 0 && val+4 <= l) {
+	if !inBoundsOffset(offset, 4, l) && inBoundsOffset(val, 4, l) {
 		val, offset = offset, val
 	}
-	if offset < 0 || offset+4 > l {
+	if !inBoundsOffset(offset, 4, l) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, l)}
 	}
 	order.PutUint32(b.Value[offset:], uint32(int32(val)))
@@ -1174,7 +1260,7 @@ func readFloat32(args []object.Object, order binary.ByteOrder, name string) obje
 	b.Mu.RLock()
 	defer b.Mu.RUnlock()
 	offset := off.Value
-	if offset < 0 || offset+4 > int64(len(b.Value)) {
+	if !inBoundsOffset(offset, 4, int64(len(b.Value))) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, len(b.Value))}
 	}
 	bits := order.Uint32(b.Value[offset:])
@@ -1217,15 +1303,15 @@ func writeFloat32(args []object.Object, order binary.ByteOrder, name string) obj
 		b.Mu.RLock()
 		l := int64(len(b.Value))
 		b.Mu.RUnlock()
-		if (offset < 0 || offset+4 > l) && (int64(fVal) >= 0 && int64(fVal)+4 <= l) {
-			fVal, offset = float32(offset), int64(fVal)
+		if !inBoundsOffset(offset, 4, l) && inBoundsOffset(v1.Value, 4, l) {
+			fVal, offset = float32(offset), v1.Value
 		}
 	}
 
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	l := int64(len(b.Value))
-	if offset < 0 || offset+4 > l {
+	if !inBoundsOffset(offset, 4, l) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, l)}
 	}
 	bits := math.Float32bits(fVal)
@@ -1248,7 +1334,7 @@ func readFloat64(args []object.Object, order binary.ByteOrder, name string) obje
 	b.Mu.RLock()
 	defer b.Mu.RUnlock()
 	offset := off.Value
-	if offset < 0 || offset+8 > int64(len(b.Value)) {
+	if !inBoundsOffset(offset, 8, int64(len(b.Value))) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, len(b.Value))}
 	}
 	bits := order.Uint64(b.Value[offset:])
@@ -1291,15 +1377,15 @@ func writeFloat64(args []object.Object, order binary.ByteOrder, name string) obj
 		b.Mu.RLock()
 		l := int64(len(b.Value))
 		b.Mu.RUnlock()
-		if (offset < 0 || offset+8 > l) && (int64(fVal) >= 0 && int64(fVal)+8 <= l) {
-			fVal, offset = float64(offset), int64(fVal)
+		if !inBoundsOffset(offset, 8, l) && inBoundsOffset(v1.Value, 8, l) {
+			fVal, offset = float64(offset), v1.Value
 		}
 	}
 
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	l := int64(len(b.Value))
-	if offset < 0 || offset+8 > l {
+	if !inBoundsOffset(offset, 8, l) {
 		return &object.Error{Message: fmt.Sprintf("%s offset %d out of bounds (length %d)", name, offset, l)}
 	}
 	bits := math.Float64bits(fVal)
@@ -1319,8 +1405,34 @@ func toInt64(obj object.Object) int64 {
 }
 
 // MsgPack Serialization Implementation
+const maxMsgPackDepth = 64
+
+func writeMsgPackString(buf *bytes.Buffer, b []byte) {
+	n := len(b)
+	if n <= 31 {
+		buf.WriteByte(byte(0xa0 | n))
+	} else if n <= 255 {
+		buf.WriteByte(0xd9)
+		buf.WriteByte(byte(n))
+	} else if n <= 65535 {
+		buf.WriteByte(0xda)
+		_ = binary.Write(buf, binary.BigEndian, uint16(n))
+	} else {
+		buf.WriteByte(0xdb)
+		_ = binary.Write(buf, binary.BigEndian, uint32(n))
+	}
+	buf.Write(b)
+}
+
 func encodeMsgPack(obj object.Object, buf *bytes.Buffer) error {
-	if obj == nil || obj == Null {
+	return encodeMsgPackDepth(obj, buf, 0)
+}
+
+func encodeMsgPackDepth(obj object.Object, buf *bytes.Buffer, depth int) error {
+	if depth > maxMsgPackDepth {
+		return fmt.Errorf("msgpack max nesting depth (%d) exceeded", maxMsgPackDepth)
+	}
+	if obj == nil || obj == Null || obj.Type() == object.NULL_OBJ {
 		buf.WriteByte(0xc0)
 		return nil
 	}
@@ -1361,21 +1473,7 @@ func encodeMsgPack(obj object.Object, buf *bytes.Buffer) error {
 		return nil
 
 	case *object.String:
-		b := []byte(v.Value)
-		n := len(b)
-		if n <= 31 {
-			buf.WriteByte(byte(0xa0 | n))
-		} else if n <= 255 {
-			buf.WriteByte(0xd9)
-			buf.WriteByte(byte(n))
-		} else if n <= 65535 {
-			buf.WriteByte(0xda)
-			_ = binary.Write(buf, binary.BigEndian, uint16(n))
-		} else {
-			buf.WriteByte(0xdb)
-			_ = binary.Write(buf, binary.BigEndian, uint32(n))
-		}
-		buf.Write(b)
+		writeMsgPackString(buf, []byte(v.Value))
 		return nil
 
 	case *object.Bytes:
@@ -1399,7 +1497,10 @@ func encodeMsgPack(obj object.Object, buf *bytes.Buffer) error {
 
 	case *object.Array:
 		v.Mu.RLock()
-		n := len(v.Elements)
+		elems := make([]object.Object, len(v.Elements))
+		copy(elems, v.Elements)
+		v.Mu.RUnlock()
+		n := len(elems)
 		if n <= 15 {
 			buf.WriteByte(byte(0x90 | n))
 		} else if n <= 65535 {
@@ -1409,18 +1510,21 @@ func encodeMsgPack(obj object.Object, buf *bytes.Buffer) error {
 			buf.WriteByte(0xdd)
 			_ = binary.Write(buf, binary.BigEndian, uint32(n))
 		}
-		for _, el := range v.Elements {
-			if err := encodeMsgPack(el, buf); err != nil {
-				v.Mu.RUnlock()
+		for _, el := range elems {
+			if err := encodeMsgPackDepth(el, buf, depth+1); err != nil {
 				return err
 			}
 		}
-		v.Mu.RUnlock()
 		return nil
 
 	case *object.Hash:
 		v.Mu.RLock()
-		n := len(v.Pairs)
+		pairs := make([]object.HashPair, 0, len(v.Pairs))
+		for _, pair := range v.Pairs {
+			pairs = append(pairs, pair)
+		}
+		v.Mu.RUnlock()
+		n := len(pairs)
 		if n <= 15 {
 			buf.WriteByte(byte(0x80 | n))
 		} else if n <= 65535 {
@@ -1430,31 +1534,42 @@ func encodeMsgPack(obj object.Object, buf *bytes.Buffer) error {
 			buf.WriteByte(0xdf)
 			_ = binary.Write(buf, binary.BigEndian, uint32(n))
 		}
-		for _, pair := range v.Pairs {
-			if err := encodeMsgPack(pair.Key, buf); err != nil {
-				v.Mu.RUnlock()
+		for _, pair := range pairs {
+			if err := encodeMsgPackDepth(pair.Key, buf, depth+1); err != nil {
 				return err
 			}
-			if err := encodeMsgPack(pair.Value, buf); err != nil {
-				v.Mu.RUnlock()
+			if err := encodeMsgPackDepth(pair.Value, buf, depth+1); err != nil {
 				return err
 			}
 		}
-		v.Mu.RUnlock()
 		return nil
 
 	default:
-		// Fall back to inspect string
-		s := obj.Inspect()
-		b := []byte(s)
-		buf.WriteByte(0xd9)
-		buf.WriteByte(byte(len(b)))
-		buf.Write(b)
+		// Fall back to inspect string using full length encoding (supports >255 bytes)
+		writeMsgPackString(buf, []byte(obj.Inspect()))
 		return nil
 	}
 }
 
+func readMsgPackBytes(r *bytes.Reader, length int) ([]byte, error) {
+	if length < 0 || length > r.Len() {
+		return nil, fmt.Errorf("msgpack truncated payload: need %d bytes, have %d", length, r.Len())
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
 func decodeMsgPack(r *bytes.Reader) (object.Object, error) {
+	return decodeMsgPackDepth(r, 0)
+}
+
+func decodeMsgPackDepth(r *bytes.Reader, depth int) (object.Object, error) {
+	if depth > maxMsgPackDepth {
+		return nil, fmt.Errorf("msgpack max nesting depth (%d) exceeded", maxMsgPackDepth)
+	}
 	b, err := r.ReadByte()
 	if err != nil {
 		return nil, err
@@ -1471,8 +1586,7 @@ func decodeMsgPack(r *bytes.Reader) (object.Object, error) {
 	// Fixstr: 0xa0 - 0xbf
 	if b >= 0xa0 && b <= 0xbf {
 		length := int(b & 0x1f)
-		strBytes := make([]byte, length)
-		_, err := r.Read(strBytes)
+		strBytes, err := readMsgPackBytes(r, length)
 		if err != nil {
 			return nil, err
 		}
@@ -1481,9 +1595,12 @@ func decodeMsgPack(r *bytes.Reader) (object.Object, error) {
 	// Fixarray: 0x90 - 0x9f
 	if b >= 0x90 && b <= 0x9f {
 		length := int(b & 0x0f)
+		if length > r.Len() {
+			return nil, fmt.Errorf("msgpack truncated array: need %d elements, have %d bytes", length, r.Len())
+		}
 		elements := make([]object.Object, length)
 		for i := 0; i < length; i++ {
-			el, err := decodeMsgPack(r)
+			el, err := decodeMsgPackDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -1494,13 +1611,16 @@ func decodeMsgPack(r *bytes.Reader) (object.Object, error) {
 	// Fixmap: 0x80 - 0x8f
 	if b >= 0x80 && b <= 0x8f {
 		length := int(b & 0x0f)
+		if length*2 > r.Len() {
+			return nil, fmt.Errorf("msgpack truncated map: need %d entries, have %d bytes", length, r.Len())
+		}
 		pairs := make(map[object.HashKey]object.HashPair)
 		for i := 0; i < length; i++ {
-			k, err := decodeMsgPack(r)
+			k, err := decodeMsgPackDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			v, err := decodeMsgPack(r)
+			v, err := decodeMsgPackDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -1521,82 +1641,158 @@ func decodeMsgPack(r *bytes.Reader) (object.Object, error) {
 		return True, nil
 	case 0xc4: // bin 8
 		var length uint8
-		_ = binary.Read(r, binary.BigEndian, &length)
-		buf := make([]byte, length)
-		_, _ = r.Read(buf)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		buf, err := readMsgPackBytes(r, int(length))
+		if err != nil {
+			return nil, err
+		}
 		return object.NewBytes(buf), nil
 	case 0xc5: // bin 16
 		var length uint16
-		_ = binary.Read(r, binary.BigEndian, &length)
-		buf := make([]byte, length)
-		_, _ = r.Read(buf)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		buf, err := readMsgPackBytes(r, int(length))
+		if err != nil {
+			return nil, err
+		}
 		return object.NewBytes(buf), nil
 	case 0xc6: // bin 32
 		var length uint32
-		_ = binary.Read(r, binary.BigEndian, &length)
-		buf := make([]byte, length)
-		_, _ = r.Read(buf)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		if uint64(length) > uint64(r.Len()) {
+			return nil, fmt.Errorf("msgpack truncated bin32: need %d bytes, have %d", length, r.Len())
+		}
+		buf, err := readMsgPackBytes(r, int(length))
+		if err != nil {
+			return nil, err
+		}
 		return object.NewBytes(buf), nil
+	case 0xca: // float 32
+		var val float32
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
+		return &object.Float{Value: float64(val)}, nil
 	case 0xcb: // float 64
 		var val float64
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Float{Value: val}, nil
 	case 0xcc: // uint 8
 		var val uint8
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xcd: // uint 16
 		var val uint16
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xce: // uint 32
 		var val uint32
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xcf: // uint 64
 		var val uint64
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xd0: // int 8
 		var val int8
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xd1: // int 16
 		var val int16
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xd2: // int 32
 		var val int32
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: int64(val)}, nil
 	case 0xd3: // int 64
 		var val int64
-		_ = binary.Read(r, binary.BigEndian, &val)
+		if err := binary.Read(r, binary.BigEndian, &val); err != nil {
+			return nil, err
+		}
 		return &object.Integer{Value: val}, nil
 	case 0xd9: // str 8
 		var length uint8
-		_ = binary.Read(r, binary.BigEndian, &length)
-		buf := make([]byte, length)
-		_, _ = r.Read(buf)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		buf, err := readMsgPackBytes(r, int(length))
+		if err != nil {
+			return nil, err
+		}
 		return &object.String{Value: string(buf)}, nil
 	case 0xda: // str 16
 		var length uint16
-		_ = binary.Read(r, binary.BigEndian, &length)
-		buf := make([]byte, length)
-		_, _ = r.Read(buf)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		buf, err := readMsgPackBytes(r, int(length))
+		if err != nil {
+			return nil, err
+		}
 		return &object.String{Value: string(buf)}, nil
 	case 0xdb: // str 32
 		var length uint32
-		_ = binary.Read(r, binary.BigEndian, &length)
-		buf := make([]byte, length)
-		_, _ = r.Read(buf)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		if uint64(length) > uint64(r.Len()) {
+			return nil, fmt.Errorf("msgpack truncated str32: need %d bytes, have %d", length, r.Len())
+		}
+		buf, err := readMsgPackBytes(r, int(length))
+		if err != nil {
+			return nil, err
+		}
 		return &object.String{Value: string(buf)}, nil
 	case 0xdc: // array 16
 		var length uint16
-		_ = binary.Read(r, binary.BigEndian, &length)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		if int(length) > r.Len() {
+			return nil, fmt.Errorf("msgpack truncated array16: need %d elements, have %d bytes", length, r.Len())
+		}
 		elements := make([]object.Object, length)
 		for i := 0; i < int(length); i++ {
-			el, err := decodeMsgPack(r)
+			el, err := decodeMsgPackDepth(r, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			elements[i] = el
+		}
+		return &object.Array{Elements: elements}, nil
+	case 0xdd: // array 32
+		var length uint32
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		if uint64(length) > uint64(r.Len()) {
+			return nil, fmt.Errorf("msgpack truncated array32: need %d elements, have %d bytes", length, r.Len())
+		}
+		elements := make([]object.Object, length)
+		for i := 0; i < int(length); i++ {
+			el, err := decodeMsgPackDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -1605,14 +1801,43 @@ func decodeMsgPack(r *bytes.Reader) (object.Object, error) {
 		return &object.Array{Elements: elements}, nil
 	case 0xde: // map 16
 		var length uint16
-		_ = binary.Read(r, binary.BigEndian, &length)
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		if int(length)*2 > r.Len() {
+			return nil, fmt.Errorf("msgpack truncated map16: need %d entries, have %d bytes", length, r.Len())
+		}
 		pairs := make(map[object.HashKey]object.HashPair)
 		for i := 0; i < int(length); i++ {
-			k, err := decodeMsgPack(r)
+			k, err := decodeMsgPackDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			v, err := decodeMsgPack(r)
+			v, err := decodeMsgPackDepth(r, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			hk, ok := k.(object.Hashable)
+			if ok {
+				pairs[hk.HashKey()] = object.HashPair{Key: k, Value: v}
+			}
+		}
+		return &object.Hash{Pairs: pairs}, nil
+	case 0xdf: // map 32
+		var length uint32
+		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
+			return nil, err
+		}
+		if uint64(length)*2 > uint64(r.Len()) {
+			return nil, fmt.Errorf("msgpack truncated map32: need %d entries, have %d bytes", length, r.Len())
+		}
+		pairs := make(map[object.HashKey]object.HashPair)
+		for i := 0; i < int(length); i++ {
+			k, err := decodeMsgPackDepth(r, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			v, err := decodeMsgPackDepth(r, depth+1)
 			if err != nil {
 				return nil, err
 			}

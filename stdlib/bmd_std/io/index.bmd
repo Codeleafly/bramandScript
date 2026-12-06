@@ -67,6 +67,9 @@ let BufferReader = fn(buf_input) {
         if (offset >= total_len) {
             return null;
         }
+        if (max_bytes == null || max_bytes <= 0) {
+            return Buffer.alloc(0);
+        }
         let remaining = total_len - offset;
         let count = max_bytes;
         if (count > remaining) {
@@ -193,7 +196,7 @@ let pipe = fn(readable, writable, opts = null) {
 
     if (opts != null) {
         let opt_type = type(opts);
-        if (opt_type == "FUNCTION") {
+        if (opt_type == "CLOSURE" || opt_type == "FUNCTION" || opt_type == "BUILTIN") {
             cb = opts;
         } else if (opt_type == "HASH") {
             if (opts["chunk_size"] != null) {

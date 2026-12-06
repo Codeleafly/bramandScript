@@ -9,6 +9,12 @@ let root_bisection = fn(f, a, b, tol, max_iter) {
 
     let fa = f(a);
     let fb = f(b);
+    if fa == 0.0 {
+        return { "root": a * 1.0, "iterations": 0, "converged": true };
+    }
+    if fb == 0.0 {
+        return { "root": b * 1.0, "iterations": 0, "converged": true };
+    }
     if fa * fb > 0.0 {
         panic("root_bisection: f(a) and f(b) must have opposite signs");
     }
@@ -164,6 +170,12 @@ let root_brent = fn(f, a, b, tol, max_iter) {
     let fa = f(left);
     let fb = f(right);
 
+    if fa == 0.0 {
+        return { "root": left, "iterations": 0, "converged": true };
+    }
+    if fb == 0.0 {
+        return { "root": right, "iterations": 0, "converged": true };
+    }
     if fa * fb > 0.0 {
         panic("root_brent: f(a) and f(b) must have opposite signs");
     }
@@ -175,83 +187,81 @@ let root_brent = fn(f, a, b, tol, max_iter) {
     let iter = 0;
 
     while iter < limit {
-        let abs_fb = fb;
-        if abs_fb < 0 { abs_fb = -abs_fb; }
-        if abs_fb < tolerance {
-            return {
-                "root": right,
-                "iterations": iter,
-                "converged": true
-            };
-        }
-
-        let abs_right_left = right - left;
-        if abs_right_left < 0 { abs_right_left = -abs_right_left; }
-        if abs_right_left < tolerance {
-            return {
-                "root": right,
-                "iterations": iter,
-                "converged": true
-            };
-        }
-
-        let m = 0.5 * (c - right);
-        let tol_act = 2.0 * tolerance;
-
-        let abs_m = m;
-        if abs_m < 0 { abs_m = -abs_m; }
-        if abs_m <= tol_act || fb == 0.0 {
-            return {
-                "root": right,
-                "iterations": iter,
-                "converged": true
-            };
-        }
-
-        let p = 0.0;
-        let q = 0.0;
-        let r = 0.0;
-
-        if abs_right_left >= tol_act && abs_fb < abs_m {
-            let s = fb / fa;
-            if left == c {
-                p = 2.0 * m * s;
-                q = 1.0 - s;
-            } else {
-                q = fa / fc;
-                r = fb / fc;
-                p = s * ((2.0 * m * q * (q - r)) - ((right - left) * (r - 1.0)));
-                q = (q - 1.0) * (r - 1.0) * (s - 1.0);
-            }
-            if p > 0.0 { q = -q; } else { p = -p; }
-            if 2.0 * p < (3.0 * m * q) - (tol_act * q) {
-                d = p / q;
-            } else {
-                d = m;
-                e = m;
-            }
-        } else {
-            d = m;
-            e = m;
-        }
-
-        left = right;
-        fa = fb;
-        right = right + d;
-        fb = f(right);
-
-        let swap_bracket = false;
-        if fb > 0.0 {
-            if fc > 0.0 { swap_bracket = true; }
-        } else if fb < 0.0 {
-            if fc < 0.0 { swap_bracket = true; }
-        }
-        if swap_bracket {
+        // Ensure right and c bracket the root and |fb| <= |fc|
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
             c = left;
             fc = fa;
             d = right - left;
             e = d;
         }
+        let abs_fc = abs(fc);
+        let abs_fb = abs(fb);
+        if abs_fc < abs_fb {
+            left = right;
+            right = c;
+            c = left;
+            fa = fb;
+            fb = fc;
+            fc = fa;
+            abs_fb = abs_fc;
+        }
+
+        let tol1 = (2.0 * 0.0000000000000002220446049250313 * abs(right)) + (0.5 * tolerance);
+        let xm = 0.5 * (c - right);
+        if abs(xm) <= tol1 || fb == 0.0 || abs_fb < tolerance {
+            return {
+                "root": right,
+                "iterations": iter,
+                "converged": true
+            };
+        }
+
+        if abs(e) >= tol1 && abs(fa) > abs_fb {
+            let s = fb / fa;
+            let p = 0.0;
+            let q = 0.0;
+            if left == c {
+                p = 2.0 * xm * s;
+                q = 1.0 - s;
+            } else {
+                q = fa / fc;
+                let r = fb / fc;
+                p = s * ((2.0 * xm * q * (q - r)) - ((right - left) * (r - 1.0)));
+                q = (q - 1.0) * (r - 1.0) * (s - 1.0);
+            }
+            if p > 0.0 {
+                q = -q;
+            }
+            let abs_p = abs(p);
+            let abs_q = abs(q);
+            let min1 = (3.0 * xm * q) - abs(tol1 * q);
+            let min2 = abs(e * q);
+            let bound = min1;
+            if min2 < bound { bound = min2; }
+            if abs_q > 0.0 && (2.0 * abs_p) < bound {
+                e = d;
+                d = abs_p / q;
+            } else {
+                d = xm;
+                e = d;
+            }
+        } else {
+            d = xm;
+            e = d;
+        }
+
+        left = right;
+        fa = fb;
+        if abs(d) > tol1 {
+            right = right + d;
+        } else {
+            if xm >= 0.0 {
+                right = right + tol1;
+            } else {
+                right = right - tol1;
+            }
+        }
+        fb = f(right);
         iter = iter + 1;
     }
 

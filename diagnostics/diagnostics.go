@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode"
 )
 
 // ANSI Color Codes
@@ -33,6 +34,9 @@ type Diagnostic struct {
 // Format renders a compiler diagnostic with 5 lines of context above and 5 below
 // with caret pointer, column highlight, and zero box borders.
 func (d *Diagnostic) Format() string {
+	if d == nil {
+		return ""
+	}
 	var out strings.Builder
 
 	// Header: ✦ error[Kind]: Message
@@ -44,17 +48,18 @@ func (d *Diagnostic) Format() string {
 	out.WriteString(fmt.Sprintf("  %s-->%s %s:%d:%d\n",
 		ColorCyan, ColorReset, d.Filename, d.Line, d.Col))
 
-	if (d.Source == "" || d.Line < 1 || d.Line > len(strings.Split(d.Source, "\n"))) && d.Filename != "" && d.Filename != "<repl>" && d.Filename != "<eval>" {
+	source := d.Source
+	if (source == "" || d.Line < 1 || d.Line > len(strings.Split(source, "\n"))) && d.Filename != "" && d.Filename != "<repl>" && d.Filename != "<eval>" {
 		if content, err := os.ReadFile(d.Filename); err == nil {
-			d.Source = string(content)
+			source = string(content)
 		}
 	}
 
-	if d.Source == "" {
+	if source == "" {
 		return out.String()
 	}
 
-	lines := strings.Split(d.Source, "\n")
+	lines := strings.Split(source, "\n")
 	totalLines := len(lines)
 
 	if d.Line < 1 || d.Line > totalLines {
@@ -82,7 +87,7 @@ func (d *Diagnostic) Format() string {
 
 	for l := startLine; l <= endLine; l++ {
 		lineIdx := l - 1
-		lineText := lines[lineIdx]
+		lineText := strings.TrimSuffix(lines[lineIdx], "\r")
 		// Convert tabs to 4 spaces for consistent visual alignment
 		sanitizedLine := strings.ReplaceAll(lineText, "\t", "    ")
 
@@ -93,22 +98,31 @@ func (d *Diagnostic) Format() string {
 				ColorCyan, lineNumStr, ColorReset,
 				ColorBold, sanitizedLine, ColorReset))
 
-			// Caret underline pointer
-			caretCol := d.Col
-			if caretCol < 1 {
-				caretCol = 1
+			// Compute visual caret offset from 1-based rune column (d.Col), expanding tabs to 4 spaces
+			lineRunes := []rune(lineText)
+			targetRuneIdx := d.Col - 1
+			if targetRuneIdx < 0 {
+				targetRuneIdx = 0
 			}
-			if caretCol > len(sanitizedLine)+1 {
-				caretCol = len(sanitizedLine) + 1
+			if targetRuneIdx > len(lineRunes) {
+				targetRuneIdx = len(lineRunes)
+			}
+			visualCol := 0
+			for i := 0; i < targetRuneIdx; i++ {
+				if lineRunes[i] == '\t' {
+					visualCol += 4
+				} else {
+					visualCol++
+				}
 			}
 
-			indent := strings.Repeat(" ", caretCol-1)
+			indent := strings.Repeat(" ", visualCol)
 			out.WriteString(fmt.Sprintf("  %s%s |%s %s%s^%s",
 				ColorCyan, strings.Repeat(" ", gutterWidth), ColorReset,
 				indent, ColorRed, ColorReset))
 
 			// Underline additional characters if token word detected
-			wordLen := getWordLength(sanitizedLine, caretCol-1)
+			wordLen := getWordLength(sanitizedLine, visualCol)
 			if wordLen > 1 {
 				out.WriteString(fmt.Sprintf("%s%s%s", ColorRed, strings.Repeat("~", wordLen-1), ColorReset))
 			}
@@ -123,7 +137,7 @@ func (d *Diagnostic) Format() string {
 			lineNumStr := fmt.Sprintf("%*d", gutterWidth, l)
 			out.WriteString(fmt.Sprintf("  %s%s |%s %s\n",
 				ColorDim, lineNumStr, ColorReset,
-				lineText))
+				sanitizedLine))
 		}
 	}
 
@@ -132,17 +146,21 @@ func (d *Diagnostic) Format() string {
 	return out.String()
 }
 
+func isIdentRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsDigit(r) || r == '_'
+}
+
 func getWordLength(line string, offset int) int {
-	if offset < 0 || offset >= len(line) {
+	runes := []rune(line)
+	if offset < 0 || offset >= len(runes) {
 		return 1
 	}
 
-	ch := line[offset]
-	if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+	ch := runes[offset]
+	if isIdentRune(ch) {
 		length := 0
-		for i := offset; i < len(line); i++ {
-			c := line[i]
-			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+		for i := offset; i < len(runes); i++ {
+			if isIdentRune(runes[i]) {
 				length++
 			} else {
 				break
@@ -152,11 +170,10 @@ func getWordLength(line string, offset int) int {
 	}
 
 	// Punctuation and multi-character operator spans (e.g. '??=', '??', '?.', '==', '!=', '<=', '>=', '&&', '||')
-	if strings.ContainsRune("?!=<>+-*/%^&|.:", rune(ch)) {
+	if strings.ContainsRune("?!=<>+-*/%^&|.:", ch) {
 		length := 0
-		for i := offset; i < len(line); i++ {
-			c := line[i]
-			if strings.ContainsRune("?!=<>+-*/%^&|.:", rune(c)) {
+		for i := offset; i < len(runes); i++ {
+			if strings.ContainsRune("?!=<>+-*/%^&|.:", runes[i]) {
 				length++
 			} else {
 				break
@@ -198,11 +215,19 @@ func GenerateHint(msg string) string {
 }
 
 func extractQuoted(s string) string {
-	parts := strings.Fields(s)
-	for _, p := range parts {
-		if strings.HasPrefix(p, "'") && strings.HasSuffix(p, "'") {
-			return strings.Trim(p, "'")
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\'' {
+			continue
 		}
+		// Skip contractions like "it's" where an identifier character precedes the quote
+		if i > 0 && (isIdentRune(rune(s[i-1]))) {
+			continue
+		}
+		end := strings.IndexByte(s[i+1:], '\'')
+		if end <= 0 {
+			continue
+		}
+		return s[i+1 : i+1+end]
 	}
 	return ""
 }

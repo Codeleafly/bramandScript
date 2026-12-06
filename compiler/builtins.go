@@ -403,4 +403,8 @@ var Builtins = []BuiltinDef{
 	{Name: "buf_compare"},
 	{Name: "buf_concat"},
 	{Name: "buf_index_of"},
+
+	// Testing Null Assertions
+	{Name: "assert_null"},
+	{Name: "assert_not_null"},
 }

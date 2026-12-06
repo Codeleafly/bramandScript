@@ -30,6 +30,18 @@ let retry = fn(operation, options) {
         }
     }
 
+    if max_attempts <= 0 {
+        return {
+            "ok": false,
+            "result": null,
+            "attempts": 0,
+            "error": "max_attempts must be >= 1"
+        };
+    }
+    if delay < 0 { delay = 0; }
+    if max_delay < 0 { max_delay = 0; }
+    if backoff_factor < 0.0 { backoff_factor = 1.0; }
+
     let attempt = 1;
     let cur_delay = delay;
     let last_err = null;

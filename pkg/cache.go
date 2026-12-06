@@ -95,6 +95,87 @@ func CachePrune(baseDir ...string) (*CachePruneResult, error) {
 
 	res := &CachePruneResult{}
 
+	// Build canonical tarball-stem -> registry package index so usernames/repos/versions
+	// containing underscores (e.g., my_org/my_repo@1.0.0_rc1) match deterministically.
+	type canonicalPkgMatch struct {
+		candKey string
+		candDir string
+	}
+	canonicalIndex := make(map[string]canonicalPkgMatch)
+
+	// Index GitHub registry directories: registry/github.com/<user>/<repo>/<ver>
+	ghRoot := filepath.Join(registryDir, "github.com")
+	if fi, statErr := os.Stat(ghRoot); statErr == nil && fi.IsDir() {
+		_ = filepath.Walk(ghRoot, func(p string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil || !info.IsDir() || p == ghRoot {
+				return nil
+			}
+			rel, relErr := filepath.Rel(ghRoot, p)
+			if relErr != nil {
+				return nil
+			}
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) == 3 && isDirWithEntrypoint(p) {
+				user, repo, ver := parts[0], parts[1], parts[2]
+				stem := fmt.Sprintf("github.com_%s_%s_%s", user, repo, ver)
+				canonicalIndex[stem] = canonicalPkgMatch{
+					candKey: fmt.Sprintf("github.com/%s/%s/%s", user, repo, ver),
+					candDir: p,
+				}
+			}
+			return nil
+		})
+	}
+
+	// Index CDN registry directories: registry/cdn/<domainHash>/<ver>
+	cdnRoot := filepath.Join(registryDir, "cdn")
+	if fi, statErr := os.Stat(cdnRoot); statErr == nil && fi.IsDir() {
+		_ = filepath.Walk(cdnRoot, func(p string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil || !info.IsDir() || p == cdnRoot {
+				return nil
+			}
+			rel, relErr := filepath.Rel(cdnRoot, p)
+			if relErr != nil {
+				return nil
+			}
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) == 2 && isDirWithEntrypoint(p) {
+				domainHash, ver := parts[0], parts[1]
+				stem := fmt.Sprintf("cdn_%s_%s", domainHash, ver)
+				canonicalIndex[stem] = canonicalPkgMatch{
+					candKey: fmt.Sprintf("cdn/%s/%s", domainHash, ver),
+					candDir: p,
+				}
+			}
+			return nil
+		})
+	}
+
+	// Also cross-reference integrity DB keys for any additional canonical entries
+	if db != nil {
+		for _, k := range db.Keys() {
+			if strings.HasPrefix(k, "github.com/") {
+				parts := strings.Split(strings.TrimPrefix(k, "github.com/"), "/")
+				if len(parts) == 3 {
+					candDir := RegistryGithubPath(parts[0], parts[1], parts[2], base)
+					if isDirWithEntrypoint(candDir) {
+						stem := fmt.Sprintf("github.com_%s_%s_%s", parts[0], parts[1], parts[2])
+						canonicalIndex[stem] = canonicalPkgMatch{candKey: k, candDir: candDir}
+					}
+				}
+			} else if strings.HasPrefix(k, "cdn/") {
+				parts := strings.Split(strings.TrimPrefix(k, "cdn/"), "/")
+				if len(parts) == 2 {
+					candDir := RegistryCdnPath(parts[0], parts[1], base)
+					if isDirWithEntrypoint(candDir) {
+						stem := fmt.Sprintf("cdn_%s_%s", parts[0], parts[1])
+						canonicalIndex[stem] = canonicalPkgMatch{candKey: k, candDir: candDir}
+					}
+				}
+			}
+		}
+	}
+
 	entries, err := os.ReadDir(tarballsDir)
 	if err != nil {
 		return res, err
@@ -111,44 +192,17 @@ func CachePrune(baseDir ...string) (*CachePruneResult, error) {
 			continue
 		}
 
-		// Determine if corresponding package exists in registry
-		canRemove := false
-		var candKey string
-		var candDir string
+		// Strip archive extension to obtain canonical tarball stem
+		stem := name
+		for _, ext := range []string{".tar.gz", ".tgz", ".zip", ".tar"} {
+			if strings.HasSuffix(stem, ext) {
+				stem = strings.TrimSuffix(stem, ext)
+				break
+			}
+		}
 
-		// Pattern: github.com_<user>_<repo>_<ver>.tar.gz
-		if strings.HasPrefix(name, "github.com_") {
-			clean := strings.TrimPrefix(name, "github.com_")
-			clean = strings.TrimSuffix(clean, ".tar.gz")
-			clean = strings.TrimSuffix(clean, ".tgz")
-			parts := strings.Split(clean, "_")
-			if len(parts) >= 3 {
-				user := parts[0]
-				repo := parts[1]
-				ver := parts[2]
-				candDir = RegistryGithubPath(user, repo, ver, base)
-				candKey = fmt.Sprintf("github.com/%s/%s/%s", user, repo, ver)
-				if isDirWithEntrypoint(candDir) {
-					canRemove = true
-				}
-			}
-		} else if strings.HasPrefix(name, "cdn_") {
-			// Pattern: cdn_<domainHash>_<ver>.tar.gz
-			clean := strings.TrimPrefix(name, "cdn_")
-			clean = strings.TrimSuffix(clean, ".tar.gz")
-			clean = strings.TrimSuffix(clean, ".tgz")
-			parts := strings.Split(clean, "_")
-			if len(parts) >= 2 {
-				domainHash := parts[0]
-				ver := parts[1]
-				candDir = RegistryCdnPath(domainHash, ver, base)
-				candKey = fmt.Sprintf("cdn/%s/%s", domainHash, ver)
-				if isDirWithEntrypoint(candDir) {
-					canRemove = true
-				}
-			}
-		} else {
-			// Other archives: check if any directory in registry matches
+		match, canRemove := canonicalIndex[stem]
+		if canRemove && !isDirWithEntrypoint(match.candDir) {
 			canRemove = false
 		}
 
@@ -158,8 +212,8 @@ func CachePrune(baseDir ...string) (*CachePruneResult, error) {
 				res.FreedBytes += info.Size()
 				if db != nil {
 					_ = db.Delete("tarballs/" + name)
-					if candKey != "" && candDir != "" && isDirWithEntrypoint(candDir) {
-						db.Set(candKey, computeDirHash(candDir), 0)
+					if match.candKey != "" && match.candDir != "" && isDirWithEntrypoint(match.candDir) {
+						db.Set(match.candKey, computeDirHash(match.candDir), 0)
 					}
 				}
 			}
@@ -286,6 +340,16 @@ func CacheVerify(baseDir ...string) (*CacheVerifyResult, error) {
 	return res, nil
 }
 
+func isSafeRelativeUnder(rootDir, candidate string) bool {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanCand := filepath.Clean(candidate)
+	rel, err := filepath.Rel(cleanRoot, cleanCand)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
 func locateRecordPath(key, base string) string {
 	tarballsDir := GetCacheTarballsDir(base)
 	registryDir := GetRegistryDir(base)
@@ -293,7 +357,11 @@ func locateRecordPath(key, base string) string {
 	// Check if key is a tarball path
 	if strings.HasPrefix(key, "tarballs/") {
 		tarName := strings.TrimPrefix(key, "tarballs/")
-		return filepath.Join(tarballsDir, tarName)
+		cand := filepath.Join(tarballsDir, tarName)
+		if !isSafeRelativeUnder(tarballsDir, cand) {
+			return ""
+		}
+		return cand
 	}
 
 	// Check GitHub package format: github.com/<user>/<repo>/<ver>
@@ -305,12 +373,12 @@ func locateRecordPath(key, base string) string {
 			ver := parts[2]
 			// Try tarball first
 			tarCand := filepath.Join(tarballsDir, fmt.Sprintf("github.com_%s_%s_%s.tar.gz", user, repo, ver))
-			if fileExists(tarCand) {
+			if isSafeRelativeUnder(tarballsDir, tarCand) && fileExists(tarCand) {
 				return tarCand
 			}
 			// Fallback to registry directory
 			regCand := RegistryGithubPath(user, repo, ver, base)
-			if pathExists(regCand) {
+			if isSafeRelativeUnder(registryDir, regCand) && pathExists(regCand) {
 				return regCand
 			}
 		}
@@ -324,12 +392,12 @@ func locateRecordPath(key, base string) string {
 			ver := parts[1]
 			// Try tarball first
 			tarCand := filepath.Join(tarballsDir, fmt.Sprintf("cdn_%s_%s.tar.gz", domainHash, ver))
-			if fileExists(tarCand) {
+			if isSafeRelativeUnder(tarballsDir, tarCand) && fileExists(tarCand) {
 				return tarCand
 			}
 			// Fallback to registry directory
 			regCand := RegistryCdnPath(domainHash, ver, base)
-			if pathExists(regCand) {
+			if isSafeRelativeUnder(registryDir, regCand) && pathExists(regCand) {
 				return regCand
 			}
 		}
@@ -352,7 +420,7 @@ func locateRecordPath(key, base string) string {
 			filepath.Join(registryDir, pkgName),
 		}
 		for _, cand := range candidates {
-			if pathExists(cand) {
+			if isSafeRelativeUnder(registryDir, cand) && pathExists(cand) {
 				return cand
 			}
 		}
@@ -360,7 +428,7 @@ func locateRecordPath(key, base string) string {
 
 	// Try direct join under registry
 	cand := filepath.Join(registryDir, key)
-	if pathExists(cand) {
+	if isSafeRelativeUnder(registryDir, cand) && pathExists(cand) {
 		return cand
 	}
 

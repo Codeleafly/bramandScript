@@ -154,22 +154,30 @@ let encode_qname = fn(domain) {
     let total_len = 1; // For terminating 0x00
     let i = 0;
     while (i < len(labels)) {
-        total_len = total_len + 1 + len(labels[i]);
+        let lbl_bytes = bytes(labels[i]);
+        let lbl_len = len(lbl_bytes);
+        if (lbl_len == 0 || lbl_len > 63) {
+            return null;
+        }
+        total_len = total_len + 1 + lbl_len;
         i = i + 1;
+    }
+    if (total_len > 255) {
+        return null;
     }
 
     let buf = bytes(total_len);
     let off = 0;
     i = 0;
     while (i < len(labels)) {
-        let lbl = labels[i];
-        let lbl_len = len(lbl);
+        let lbl_bytes = bytes(labels[i]);
+        let lbl_len = len(lbl_bytes);
         buf[off] = lbl_len;
         off = off + 1;
 
         let j = 0;
         while (j < lbl_len) {
-            buf[off] = ord(lbl[j]);
+            buf[off] = lbl_bytes[j];
             off = off + 1;
             j = j + 1;
         }
@@ -180,7 +188,8 @@ let encode_qname = fn(domain) {
 };
 
 // Decodes a QNAME from raw bytes starting at offset, supporting RFC 1035 compression pointers (0xC0 | offset).
-// Returns { "name": "...", "bytes_consumed": N, "next_offset": offset + N }.
+// Rejects labels > 63 bytes and compression pointer loops.
+// Returns { "name": "...", "bytes_consumed": N, "next_offset": offset + N, "valid": true/false }.
 let decode_qname = fn(raw_bytes, offset = 0) {
     let b = raw_bytes;
     if (type(b) != "BYTES") {
@@ -192,10 +201,11 @@ let decode_qname = fn(raw_bytes, offset = 0) {
     let bytes_consumed = -1;
     let hops = 0;
     let max_hops = 32;
+    let visited = {};
 
     while (hops < max_hops) {
-        if (curr >= len(b)) {
-            break;
+        if (curr < 0 || curr >= len(b)) {
+            return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "OutOfBounds"};
         }
         let octet = b[curr];
         if (octet == 0) {
@@ -209,27 +219,40 @@ let decode_qname = fn(raw_bytes, offset = 0) {
         if ((octet & 0xC0) == 0xC0) {
             // RFC 1035 Compression Pointer: 2 octets
             if (curr + 1 >= len(b)) {
-                break;
+                return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "TruncatedPointer"};
             }
             let ptr_offset = ((octet & 0x3F) << 8) | b[curr + 1];
+            if (ptr_offset >= len(b)) {
+                return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "InvalidPointerOffset"};
+            }
+            if (visited[str(ptr_offset)] == true || ptr_offset == curr) {
+                return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "PointerLoop"};
+            }
+            visited[str(curr)] = true;
+            visited[str(ptr_offset)] = true;
             if (bytes_consumed == -1) {
                 bytes_consumed = (curr + 2) - offset;
             }
             curr = ptr_offset;
             hops = hops + 1;
+        } else if ((octet & 0xC0) != 0) {
+            // RFC 1035 Section 4.1.4: bits 01 and 10 are reserved/invalid; labels must be <= 63 bytes
+            return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "InvalidLabelLength"};
         } else {
-            // Direct Label
+            // Direct Label (1..63 bytes)
             let label_len = octet;
             curr = curr + 1;
-            let lbl_str = "";
-            let j = 0;
-            while (j < label_len && curr < len(b)) {
-                lbl_str = lbl_str + chr(b[curr]);
-                curr = curr + 1;
-                j = j + 1;
+            if (curr + label_len > len(b)) {
+                return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "TruncatedLabel"};
             }
+            let lbl_str = slice(b, curr, curr + label_len).to_string();
+            curr = curr + label_len;
             labels = push(labels, lbl_str);
         }
+    }
+
+    if (hops >= max_hops) {
+        return {"name": "", "bytes_consumed": 0, "next_offset": offset, "valid": false, "error": "TooManyPointerHops"};
     }
 
     if (bytes_consumed == -1) {
@@ -240,7 +263,8 @@ let decode_qname = fn(raw_bytes, offset = 0) {
     return {
         "name": domain,
         "bytes_consumed": bytes_consumed,
-        "next_offset": offset + bytes_consumed
+        "next_offset": offset + bytes_consumed,
+        "valid": true
     };
 };
 
@@ -267,6 +291,9 @@ let encode_query = fn(domain, qtype = 1, id = null) {
     });
 
     let qname = encode_qname(domain);
+    if (qname == null) {
+        return null;
+    }
     let total_len = 12 + len(qname) + 4; // 12-byte header + qname + 2-byte QTYPE + 2-byte QCLASS
     let pkt = bytes(total_len);
 
@@ -320,6 +347,9 @@ let decode_response = fn(raw_bytes) {
     let qi = 0;
     while (qi < hdr["qdcount"] && off < len(b)) {
         let q_dec = decode_qname(b, off);
+        if (q_dec["valid"] == false) {
+            return null;
+        }
         off = q_dec["next_offset"];
         if (off + 4 > len(b)) {
             break;
@@ -340,6 +370,7 @@ let decode_response = fn(raw_bytes) {
     let decode_rr = fn() {
         if (off >= len(b)) { return null; }
         let name_dec = decode_qname(b, off);
+        if (name_dec["valid"] == false) { return null; }
         off = name_dec["next_offset"];
         if (off + 10 > len(b)) { return null; }
 
@@ -353,6 +384,8 @@ let decode_response = fn(raw_bytes) {
 
         let rdata_start = off;
         let parsed_data = null;
+        let mx_pref = null;
+        let mx_exch = null;
 
         if (r_type == TYPE_A && rd_len == 4) {
             // IPv4 dotted-quad address
@@ -363,20 +396,35 @@ let decode_response = fn(raw_bytes) {
                 str(b[off + 3])
             ];
             parsed_data = join(ip_parts, ".");
-        } else if (r_type == TYPE_CNAME) {
-            // CNAME domain name (handles internal pointers)
-            let cname_dec = decode_qname(b, off);
-            parsed_data = cname_dec["name"];
+        } else if (r_type == TYPE_CNAME || r_type == TYPE_NS || r_type == TYPE_PTR) {
+            // Domain name target (CNAME, NS, PTR; supports compression pointers)
+            let name_target = decode_qname(b, off);
+            if (name_target["valid"] == false) { return null; }
+            parsed_data = name_target["name"];
+        } else if (r_type == TYPE_MX && rd_len >= 3) {
+            // MX record: 16-bit preference + exchange domain name
+            mx_pref = b.read_u16(off, "be");
+            let exch_dec = decode_qname(b, off + 2);
+            if (exch_dec["valid"] == false) { return null; }
+            mx_exch = exch_dec["name"];
+            parsed_data = str(mx_pref) + " " + mx_exch;
         } else if (r_type == TYPE_TXT) {
-            // TXT character-string: 1-byte length followed by string
-            let txt_len = b[off];
-            let txt_str = "";
-            let ti = 0;
-            while (ti < txt_len && (off + 1 + ti) < (rdata_start + rd_len)) {
-                txt_str = txt_str + chr(b[off + 1 + ti]);
-                ti = ti + 1;
+            // TXT RDATA: one or more <character-string> entries (1-byte length + bytes)
+            let txt_bytes = bytes(0);
+            let pos = off;
+            let end_pos = rdata_start + rd_len;
+            while (pos < end_pos) {
+                let txt_len = b[pos];
+                pos = pos + 1;
+                if (pos + txt_len > end_pos) {
+                    txt_len = end_pos - pos;
+                }
+                if (txt_len > 0) {
+                    txt_bytes = txt_bytes + slice(b, pos, pos + txt_len);
+                    pos = pos + txt_len;
+                }
             }
-            parsed_data = txt_str;
+            parsed_data = txt_bytes.to_string();
         } else if (r_type == TYPE_AAAA && rd_len == 16) {
             // IPv6 address formatted from raw bytes
             let raw_sub = b.slice(off, off + rd_len);
@@ -397,7 +445,7 @@ let decode_response = fn(raw_bytes) {
 
         off = rdata_start + rd_len;
 
-        return {
+        let rr = {
             "name": name_dec["name"],
             "type": r_type,
             "class": r_class,
@@ -405,6 +453,11 @@ let decode_response = fn(raw_bytes) {
             "rdlength": rd_len,
             "data": parsed_data
         };
+        if (mx_pref != null) {
+            rr["preference"] = mx_pref;
+            rr["exchange"] = mx_exch;
+        }
+        return rr;
     };
 
     // Decode Answer Section
@@ -534,16 +587,61 @@ let encode_response = fn(opts = {}) {
             rdata_bytes[1] = int(parts[1]);
             rdata_bytes[2] = int(parts[2]);
             rdata_bytes[3] = int(parts[3]);
-        } else if (a_type == TYPE_CNAME) {
-            rdata_bytes = encode_qname(a["data"]);
+        } else if (a_type == TYPE_CNAME || a_type == TYPE_NS || a_type == TYPE_PTR) {
+            let enc_target = encode_qname(a["data"]);
+            if (enc_target != null) { rdata_bytes = enc_target; }
+        } else if (a_type == TYPE_MX) {
+            let pref = 10;
+            let exch = "";
+            if (type(a["data"]) == "HASH") {
+                if (a["data"]["preference"] != null) { pref = int(a["data"]["preference"]); }
+                if (a["data"]["exchange"] != null) { exch = str(a["data"]["exchange"]); }
+            } else {
+                let mx_parts = split(trim(str(a["data"])), " ");
+                if (len(mx_parts) >= 2) {
+                    pref = int(mx_parts[0]);
+                    exch = mx_parts[1];
+                } else {
+                    exch = trim(str(a["data"]));
+                }
+            }
+            let exch_bytes = encode_qname(exch);
+            if (exch_bytes == null) { exch_bytes = encode_qname("."); }
+            rdata_bytes = bytes(2);
+            rdata_bytes.write_u16(0, pref, "be");
+            rdata_bytes = rdata_bytes + exch_bytes;
         } else if (a_type == TYPE_TXT) {
-            let txt = str(a["data"]);
-            rdata_bytes = bytes(1 + len(txt));
-            rdata_bytes[0] = len(txt);
-            let ti = 0;
-            while (ti < len(txt)) {
-                rdata_bytes[1 + ti] = ord(txt[ti]);
-                ti = ti + 1;
+            let txt_list = [];
+            if (type(a["data"]) == "ARRAY") {
+                txt_list = a["data"];
+            } else {
+                let txt_all = bytes(str(a["data"]));
+                if (len(txt_all) == 0) {
+                    push(txt_list, bytes(0));
+                } else {
+                    let pos = 0;
+                    while (pos < len(txt_all)) {
+                        let end_p = pos + 255;
+                        if (end_p > len(txt_all)) { end_p = len(txt_all); }
+                        push(txt_list, slice(txt_all, pos, end_p));
+                        pos = end_p;
+                    }
+                }
+            }
+            rdata_bytes = bytes(0);
+            let ci = 0;
+            while (ci < len(txt_list)) {
+                let chunk_b = txt_list[ci];
+                if (type(chunk_b) != "BYTES") {
+                    chunk_b = bytes(str(chunk_b));
+                }
+                if (len(chunk_b) > 255) {
+                    chunk_b = slice(chunk_b, 0, 255);
+                }
+                let hdr_len_b = bytes(1);
+                hdr_len_b[0] = len(chunk_b);
+                rdata_bytes = rdata_bytes + hdr_len_b + chunk_b;
+                ci = ci + 1;
             }
         }
 

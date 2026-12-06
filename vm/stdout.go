@@ -36,20 +36,26 @@ func GetStdout() io.Writer {
 func StdoutWrite(s string) {
 	stdoutMu.Lock()
 	defer stdoutMu.Unlock()
-	if len(s) > 0 {
+	if stdoutWriter == nil {
+		return
+	}
+	if _, err := fmt.Fprint(stdoutWriter, s); err == nil && len(s) > 0 {
 		lastStdoutByte = s[len(s)-1]
 	}
-	fmt.Fprint(stdoutWriter, s)
 }
 
 // EnsureStdoutNewline writes a newline to the active stdout writer if the last written byte was not a newline.
 func EnsureStdoutNewline() bool {
 	stdoutMu.Lock()
 	defer stdoutMu.Unlock()
+	if stdoutWriter == nil {
+		return false
+	}
 	if lastStdoutByte != '\n' {
-		fmt.Fprintln(stdoutWriter)
-		lastStdoutByte = '\n'
-		return true
+		if _, err := fmt.Fprintln(stdoutWriter); err == nil {
+			lastStdoutByte = '\n'
+			return true
+		}
 	}
 	return false
 }

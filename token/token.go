@@ -149,6 +149,14 @@ var keywords = map[string]TokenType{
 	"comptime": COMPTIME,
 }
 
+var keywordTypes = func() map[TokenType]bool {
+	m := make(map[TokenType]bool, len(keywords))
+	for _, kw := range keywords {
+		m[kw] = true
+	}
+	return m
+}()
+
 func LookupIdent(ident string) TokenType {
 	if tok, ok := keywords[ident]; ok {
 		return tok
@@ -157,10 +165,5 @@ func LookupIdent(ident string) TokenType {
 }
 
 func IsKeyword(tok TokenType) bool {
-	for _, kw := range keywords {
-		if kw == tok {
-			return true
-		}
-	}
-	return false
+	return keywordTypes[tok]
 }

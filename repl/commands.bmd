@@ -55,14 +55,34 @@ let execute_repl_command = fn(trimmed, sess) {
         ed.run_editor_mode(sess, trimmed);
         return { "handled": true, "exit": false };
     }
+    if trimmed == ":disasm" {
+        println(fmt.c_yellow("Usage: :disasm <expression>"));
+        return { "handled": true, "exit": false };
+    }
     if str_pkg.starts_with(trimmed, ":disasm ") {
         let expr = trim(str_pkg.slice(trimmed, 8, len(trimmed)));
+        if expr == "" {
+            println(fmt.c_yellow("Usage: :disasm <expression>"));
+            return { "handled": true, "exit": false };
+        }
         let disassembled = disasm(expr);
-        println(disassembled);
+        if type(disassembled) == "ERROR" {
+            println(fmt.c_red("✦ Error: ") + str(disassembled));
+        } else {
+            println(disassembled);
+        }
+        return { "handled": true, "exit": false };
+    }
+    if trimmed == ":type" {
+        println(fmt.c_yellow("Usage: :type <expression>"));
         return { "handled": true, "exit": false };
     }
     if str_pkg.starts_with(trimmed, ":type ") {
         let expr = trim(str_pkg.slice(trimmed, 6, len(trimmed)));
+        if expr == "" {
+            println(fmt.c_yellow("Usage: :type <expression>"));
+            return { "handled": true, "exit": false };
+        }
         let res = eval(expr, sess);
         if type(res) == "ERROR" {
             println(fmt.c_red("✦ Error: ") + str(res));
@@ -71,8 +91,16 @@ let execute_repl_command = fn(trimmed, sess) {
         }
         return { "handled": true, "exit": false };
     }
+    if trimmed == ":time" {
+        println(fmt.c_yellow("Usage: :time <expression>"));
+        return { "handled": true, "exit": false };
+    }
     if str_pkg.starts_with(trimmed, ":time ") {
         let expr = trim(str_pkg.slice(trimmed, 6, len(trimmed)));
+        if expr == "" {
+            println(fmt.c_yellow("Usage: :time <expression>"));
+            return { "handled": true, "exit": false };
+        }
         let t0 = time_ms();
         let res = eval(expr, sess);
         let elapsed = time_ms() - t0;

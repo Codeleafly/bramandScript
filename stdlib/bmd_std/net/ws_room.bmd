@@ -5,8 +5,11 @@
 struct RoomHub {
     rooms,
     clients,
+    mu,
 
     fn join(room, client_id, conn, metadata) {
+        mu.lock();
+        defer mu.unlock();
         if rooms[room] == null {
             rooms[room] = {};
         }
@@ -29,6 +32,8 @@ struct RoomHub {
     }
 
     fn leave(room, client_id) {
+        mu.lock();
+        defer mu.unlock();
         if rooms[room] != null {
             delete(rooms[room], client_id);
             if len(rooms[room]) == 0 {
@@ -44,6 +49,8 @@ struct RoomHub {
     }
 
     fn leave_all(client_id) {
+        mu.lock();
+        defer mu.unlock();
         if clients[client_id] != null {
             let user_rooms = keys(clients[client_id]);
             let i = 0;
@@ -62,34 +69,46 @@ struct RoomHub {
     }
 
     fn broadcast(room, message, exclude_id) {
+        mu.lock();
         if rooms[room] == null {
+            mu.unlock();
             return 0;
         }
         let room_clients = rooms[room];
         let client_ids = keys(room_clients);
-        let delivered = 0;
+        let targets = [];
         let i = 0;
         while i < len(client_ids) {
             let cid = client_ids[i];
             if cid != exclude_id {
                 let entry = room_clients[cid];
-                let conn = entry["conn"];
-                if conn != null {
-                    if conn["write"] != null {
-                        conn.write("" + message);
-                    } else if conn["send"] != null {
-                        conn.send("" + message);
-                    }
+                if entry != null && entry["conn"] != null {
+                    push(targets, entry["conn"]);
                 }
-                delivered = delivered + 1;
             }
+            i = i + 1;
+        }
+        mu.unlock();
+
+        let delivered = 0;
+        i = 0;
+        while i < len(targets) {
+            let conn = targets[i];
+            if conn["write"] != null {
+                conn.write("" + message);
+            } else if conn["send"] != null {
+                conn.send("" + message);
+            }
+            delivered = delivered + 1;
             i = i + 1;
         }
         return delivered;
     }
 
     fn broadcast_all(message, exclude_id) {
+        mu.lock();
         let all_rooms = keys(rooms);
+        mu.unlock();
         let total = 0;
         let i = 0;
         while i < len(all_rooms) {
@@ -100,6 +119,8 @@ struct RoomHub {
     }
 
     fn room_count(room) {
+        mu.lock();
+        defer mu.unlock();
         if rooms[room] == null {
             return 0;
         }
@@ -107,10 +128,14 @@ struct RoomHub {
     }
 
     fn list_rooms() {
+        mu.lock();
+        defer mu.unlock();
         return keys(rooms);
     }
 
     fn list_clients(room) {
+        mu.lock();
+        defer mu.unlock();
         if rooms[room] == null {
             return [];
         }
@@ -118,6 +143,8 @@ struct RoomHub {
     }
 
     fn is_in_room(room, client_id) {
+        mu.lock();
+        defer mu.unlock();
         if rooms[room] == null {
             return false;
         }
@@ -126,7 +153,7 @@ struct RoomHub {
 }
 
 let new_room_hub = fn() {
-    return RoomHub({}, {});
+    return RoomHub({}, {}, mutex());
 };
 
 let create_room_hub = new_room_hub;

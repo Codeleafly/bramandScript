@@ -75,30 +75,69 @@ type BigFloat struct {
 func (b *BigFloat) Type() ObjectType { return BIG_FLOAT_OBJ }
 func (b *BigFloat) Inspect() string  { return b.Value.Text('g', -1) }
 
-func (b *BigFloat) Add(other *BigFloat) *BigFloat {
+func (b *BigFloat) Add(other *BigFloat) (out *BigFloat) {
+	if b == nil || b.Value == nil || other == nil || other.Value == nil {
+		return &BigFloat{Value: new(big.Float)}
+	}
+	defer func() {
+		if recover() != nil {
+			out = &BigFloat{Value: new(big.Float)}
+		}
+	}()
 	res := new(big.Float).Add(b.Value, other.Value)
 	return &BigFloat{Value: res}
 }
 
-func (b *BigFloat) Sub(other *BigFloat) *BigFloat {
+func (b *BigFloat) Sub(other *BigFloat) (out *BigFloat) {
+	if b == nil || b.Value == nil || other == nil || other.Value == nil {
+		return &BigFloat{Value: new(big.Float)}
+	}
+	defer func() {
+		if recover() != nil {
+			out = &BigFloat{Value: new(big.Float)}
+		}
+	}()
 	res := new(big.Float).Sub(b.Value, other.Value)
 	return &BigFloat{Value: res}
 }
 
-func (b *BigFloat) Mul(other *BigFloat) *BigFloat {
+func (b *BigFloat) Mul(other *BigFloat) (out *BigFloat) {
+	if b == nil || b.Value == nil || other == nil || other.Value == nil {
+		return &BigFloat{Value: new(big.Float)}
+	}
+	defer func() {
+		if recover() != nil {
+			out = &BigFloat{Value: new(big.Float)}
+		}
+	}()
 	res := new(big.Float).Mul(b.Value, other.Value)
 	return &BigFloat{Value: res}
 }
 
-func (b *BigFloat) Div(other *BigFloat) (*BigFloat, error) {
+func (b *BigFloat) Div(other *BigFloat) (out *BigFloat, err error) {
+	if b == nil || b.Value == nil || other == nil || other.Value == nil {
+		return nil, fmt.Errorf("nil BigFloat operand")
+	}
 	if other.Value.Sign() == 0 {
 		return nil, fmt.Errorf("division by zero in BigFloat")
 	}
+	if b.Value.IsInf() && other.Value.IsInf() {
+		return nil, fmt.Errorf("indeterminate Inf/Inf in BigFloat")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			out = nil
+			err = fmt.Errorf("invalid BigFloat division: %v", r)
+		}
+	}()
 	res := new(big.Float).Quo(b.Value, other.Value)
 	return &BigFloat{Value: res}, nil
 }
 
 func (b *BigFloat) Sqrt() (*BigFloat, error) {
+	if b == nil || b.Value == nil {
+		return nil, fmt.Errorf("nil BigFloat operand")
+	}
 	if b.Value.Sign() < 0 {
 		return nil, fmt.Errorf("square root of negative BigFloat")
 	}
@@ -242,6 +281,9 @@ type Matrix struct {
 }
 
 func NewMatrix(rows, cols int) *Matrix {
+	if rows < 0 || cols < 0 {
+		return &Matrix{Rows: 0, Cols: 0, Data: [][]float64{}}
+	}
 	data := make([][]float64, rows)
 	for i := range data {
 		data[i] = make([]float64, cols)

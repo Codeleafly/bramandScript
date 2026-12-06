@@ -73,6 +73,9 @@ let evaluate_document_filter = fn(doc, filter) {
 
 // Merge fields from source into target document
 let merge_doc_fields = fn(target, source) {
+    if target == null || source == null || type(source) != "HASH" {
+        return;
+    }
     let source_keys = keys(source);
     let i = 0;
     while i < len(source_keys) {
@@ -84,24 +87,85 @@ let merge_doc_fields = fn(target, source) {
     }
 };
 
+// Safe atomic-style persistence: serialize before touching disk, keep backup on overwrite
 let persist_docs_to_disk = fn(filepath, docs) {
     if filepath != null && len(filepath) > 0 {
         let content = json_stringify(docs);
-        write_file(filepath, content);
+        if type(content) == "ERROR" {
+            return content;
+        }
+        let bak_path = filepath + ".bak";
+        let has_bak = false;
+        if file_exists(filepath) == true {
+            let old_content = read_file(filepath);
+            if old_content != null && type(old_content) != "ERROR" {
+                let b_res = write_file(bak_path, old_content);
+                if type(b_res) != "ERROR" {
+                    has_bak = true;
+                }
+            }
+        }
+        let w_res = write_file(filepath, content);
+        if type(w_res) == "ERROR" {
+            return w_res;
+        }
+        if has_bak && file_exists(bak_path) == true {
+            delete_file(bak_path);
+        }
+        return true;
     }
+    return true;
 };
 
 let load_docs_from_disk = fn(filepath) {
-    if filepath != null && len(filepath) > 0 && file_exists(filepath) == true {
-        let content = read_file(filepath);
-        if content != null && len(content) > 0 {
-            let parsed = json_parse(content);
-            if parsed != null && type(parsed) == "ARRAY" {
-                return parsed;
+    if filepath != null && len(filepath) > 0 {
+        if file_exists(filepath) == true {
+            let content = read_file(filepath);
+            if content != null && type(content) != "ERROR" && len(content) > 0 {
+                let parsed = json_parse(content);
+                if parsed != null && type(parsed) == "ARRAY" {
+                    return parsed;
+                }
+            }
+        }
+        // Recover from backup if primary file was missing or corrupted mid-write
+        let bak_path = filepath + ".bak";
+        if file_exists(bak_path) == true {
+            let bak_content = read_file(bak_path);
+            if bak_content != null && type(bak_content) != "ERROR" && len(bak_content) > 0 {
+                let parsed_bak = json_parse(bak_content);
+                if parsed_bak != null && type(parsed_bak) == "ARRAY" {
+                    return parsed_bak;
+                }
             }
         }
     }
     return [];
+};
+
+let compute_next_id_counter = fn(col_name, doc_list) {
+    let next_id = 1;
+    let prefix = col_name + "_";
+    let plen = len(prefix);
+    let i = 0;
+    while i < len(doc_list) {
+        let d = doc_list[i];
+        if d != null && type(d) == "HASH" && d["_id"] != null {
+            let id_str = "" + d["_id"];
+            if len(id_str) > plen && slice(id_str, 0, plen) == prefix {
+                let suffix = slice(id_str, plen, len(id_str));
+                let num = int(suffix);
+                if type(num) == "INTEGER" && num >= next_id {
+                    next_id = num + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if len(doc_list) + 1 > next_id {
+        next_id = len(doc_list) + 1;
+    }
+    return next_id;
 };
 
 // Collection struct
@@ -110,9 +174,13 @@ struct Collection {
     filepath,
     docs,
     id_counter,
+    mu,
 
     fn insert(doc) {
         if doc == null { return null; }
+        mu.lock();
+        defer mu.unlock();
+
         let new_doc = {};
         let d_keys = keys(doc);
         let k = 0;
@@ -133,18 +201,41 @@ struct Collection {
     }
 
     fn insert_many(doc_list) {
+        if doc_list == null { return []; }
+        mu.lock();
+        defer mu.unlock();
+
         let inserted = [];
         let i = 0;
         while i < len(doc_list) {
             let doc = doc_list[i];
-            let res = insert(doc);
-            inserted = inserted + [res];
+            if doc != null {
+                let new_doc = {};
+                let d_keys = keys(doc);
+                let k = 0;
+                while k < len(d_keys) {
+                    let key_name = d_keys[k];
+                    new_doc[key_name] = doc[key_name];
+                    k = k + 1;
+                }
+                if new_doc["_id"] == null {
+                    new_doc["_id"] = name + "_" + id_counter;
+                    id_counter = id_counter + 1;
+                }
+                docs = docs + [new_doc];
+                inserted = inserted + [new_doc];
+            }
             i = i + 1;
+        }
+        if len(inserted) > 0 {
+            persist_docs_to_disk(filepath, docs);
         }
         return inserted;
     }
 
     fn find(filter) {
+        mu.lock();
+        defer mu.unlock();
         let results = [];
         let i = 0;
         while i < len(docs) {
@@ -158,6 +249,8 @@ struct Collection {
     }
 
     fn find_one(filter) {
+        mu.lock();
+        defer mu.unlock();
         let i = 0;
         while i < len(docs) {
             let d = docs[i];
@@ -170,12 +263,20 @@ struct Collection {
     }
 
     fn update(filter, update_doc) {
-        let modified = 0;
+        if update_doc == null || type(update_doc) != "HASH" {
+            return 0;
+        }
         let update_payload = update_doc;
-        if update_doc != null && update_doc["$set"] != null {
+        if update_doc["$set"] != null {
             update_payload = update_doc["$set"];
         }
+        if update_payload == null || type(update_payload) != "HASH" {
+            return 0;
+        }
 
+        mu.lock();
+        defer mu.unlock();
+        let modified = 0;
         let i = 0;
         while i < len(docs) {
             let d = docs[i];
@@ -193,6 +294,8 @@ struct Collection {
     }
 
     fn remove(filter) {
+        mu.lock();
+        defer mu.unlock();
         let remaining = [];
         let removed_count = 0;
         let i = 0;
@@ -214,22 +317,38 @@ struct Collection {
     }
 
     fn count(filter) {
+        mu.lock();
+        defer mu.unlock();
         if filter == null || len(filter) == 0 {
             return len(docs);
         }
-        return len(find(filter));
+        let cnt = 0;
+        let i = 0;
+        while i < len(docs) {
+            if evaluate_document_filter(docs[i], filter) == true {
+                cnt = cnt + 1;
+            }
+            i = i + 1;
+        }
+        return cnt;
     }
 
     fn save() {
+        mu.lock();
+        defer mu.unlock();
         persist_docs_to_disk(filepath, docs);
     }
 
     fn load() {
+        mu.lock();
+        defer mu.unlock();
         docs = load_docs_from_disk(filepath);
-        id_counter = len(docs) + 1;
+        id_counter = compute_next_id_counter(name, docs);
     }
 
     fn clear() {
+        mu.lock();
+        defer mu.unlock();
         docs = [];
         persist_docs_to_disk(filepath, docs);
     }
@@ -237,10 +356,11 @@ struct Collection {
 
 let create_collection = fn(name, filepath) {
     let initial_docs = [];
-    if filepath != null && len(filepath) > 0 && file_exists(filepath) == true {
+    if filepath != null && len(filepath) > 0 {
         initial_docs = load_docs_from_disk(filepath);
     }
-    let col = Collection(name, filepath, initial_docs, len(initial_docs) + 1);
+    let next_id = compute_next_id_counter(name, initial_docs);
+    let col = Collection(name, filepath, initial_docs, next_id, mutex());
     return col;
 };
 
@@ -248,8 +368,11 @@ let create_collection = fn(name, filepath) {
 struct DocumentDB {
     db_dir,
     collections,
+    mu,
 
     fn collection(name) {
+        mu.lock();
+        defer mu.unlock();
         if collections[name] != null {
             return collections[name];
         }
@@ -263,10 +386,14 @@ struct DocumentDB {
     }
 
     fn list_collections() {
+        mu.lock();
+        defer mu.unlock();
         return keys(collections);
     }
 
     fn drop_collection(name) {
+        mu.lock();
+        defer mu.unlock();
         if collections[name] != null {
             let col = collections[name];
             if col["filepath"] != null && file_exists(col["filepath"]) == true {
@@ -280,7 +407,7 @@ struct DocumentDB {
 }
 
 let open_document_db = fn(db_dir) {
-    return DocumentDB(db_dir, {});
+    return DocumentDB(db_dir, {}, mutex());
 };
 
 let new_doc_db = open_document_db;

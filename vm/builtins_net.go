@@ -20,6 +20,15 @@ import (
 	"bramandscript/object"
 )
 
+const maxHTTPResponseBytes = 64 << 20
+
+var sharedHTTPTransport = &http.Transport{
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 20,
+	IdleConnTimeout:     90 * time.Second,
+	TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+}
+
 func parseNetAddr(arg object.Object) string {
 	if sObj, ok := arg.(*object.String); ok {
 		return sObj.Value
@@ -36,7 +45,10 @@ func extractNetConn(arg object.Object) (object.NetConn, error) {
 	}
 	if h, ok := arg.(*object.Hash); ok {
 		rawKey := (&object.String{Value: "raw"}).HashKey()
-		if pair, found := h.Pairs[rawKey]; found {
+		h.Mu.RLock()
+		pair, found := h.Pairs[rawKey]
+		h.Mu.RUnlock()
+		if found {
 			if c, ok := pair.Value.(object.NetConn); ok {
 				return c, nil
 			}
@@ -115,38 +127,34 @@ func dialTLS(addrStr, hostName string, timeoutMs int64, insecure bool) (*object.
 
 func init() {
 	RegisterBuiltins(map[string]*object.Builtin{
-		"net_listen_tcp": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("net_listen_tcp requires 1 argument (addr). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				l, err := net.Listen("tcp", addr)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.TcpServer{Listener: l}
-			},
-		},
-		"tcp_listen": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("tcp_listen requires 1 argument (addr). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				l, err := net.Listen("tcp", addr)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.TcpServer{Listener: l}
-			},
-		},
+		"net_listen_tcp": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("net_listen_tcp requires 1 argument (addr). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.TcpServer{Listener: l}
+		}),
+		"tcp_listen": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("tcp_listen requires 1 argument (addr). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.TcpServer{Listener: l}
+		}),
 		"tcp_accept": {
 			Fn: func(args ...object.Object) object.Object {
 				if len(args) != 1 {
@@ -163,81 +171,75 @@ func init() {
 				return conn
 			},
 		},
-		"net_dial_tcp": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
+		"net_dial_tcp": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("net_dial_tcp requires 1 or 2 arguments (addr, [timeout_ms]). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			timeout := 5 * time.Second
+			if len(args) == 2 {
+				if iObj, ok := args[1].(*object.Integer); ok && iObj.Value > 0 {
+					timeout = time.Duration(iObj.Value) * time.Millisecond
 				}
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("net_dial_tcp requires 1 or 2 arguments (addr, [timeout_ms]). got=%d", len(args))}
+			}
+			conn, err := net.DialTimeout("tcp", addr, timeout)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.TcpConn{
+				Conn:   conn,
+				Reader: bufio.NewReader(conn),
+			}
+		}),
+		"tcp_dial": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("tcp_dial requires 1 or 2 arguments (addr, [timeout_ms]). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			timeout := 5 * time.Second
+			if len(args) == 2 {
+				if iObj, ok := args[1].(*object.Integer); ok && iObj.Value > 0 {
+					timeout = time.Duration(iObj.Value) * time.Millisecond
 				}
-				addr := parseNetAddr(args[0])
-				timeout := 5 * time.Second
-				if len(args) == 2 {
-					if iObj, ok := args[1].(*object.Integer); ok && iObj.Value > 0 {
-						timeout = time.Duration(iObj.Value) * time.Millisecond
-					}
+			}
+			conn, err := net.DialTimeout("tcp", addr, timeout)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.TcpConn{
+				Conn:   conn,
+				Reader: bufio.NewReader(conn),
+			}
+		}),
+		"tcp_connect": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("tcp_connect requires 1 or 2 arguments (addr, [timeout_ms]). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			timeout := 5 * time.Second
+			if len(args) == 2 {
+				if iObj, ok := args[1].(*object.Integer); ok && iObj.Value > 0 {
+					timeout = time.Duration(iObj.Value) * time.Millisecond
 				}
-				conn, err := net.DialTimeout("tcp", addr, timeout)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.TcpConn{
-					Conn:   conn,
-					Reader: bufio.NewReader(conn),
-				}
-			},
-		},
-		"tcp_dial": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("tcp_dial requires 1 or 2 arguments (addr, [timeout_ms]). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				timeout := 5 * time.Second
-				if len(args) == 2 {
-					if iObj, ok := args[1].(*object.Integer); ok && iObj.Value > 0 {
-						timeout = time.Duration(iObj.Value) * time.Millisecond
-					}
-				}
-				conn, err := net.DialTimeout("tcp", addr, timeout)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.TcpConn{
-					Conn:   conn,
-					Reader: bufio.NewReader(conn),
-				}
-			},
-		},
-		"tcp_connect": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("tcp_connect requires 1 or 2 arguments (addr, [timeout_ms]). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				timeout := 5 * time.Second
-				if len(args) == 2 {
-					if iObj, ok := args[1].(*object.Integer); ok && iObj.Value > 0 {
-						timeout = time.Duration(iObj.Value) * time.Millisecond
-					}
-				}
-				conn, err := net.DialTimeout("tcp", addr, timeout)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.TcpConn{
-					Conn:   conn,
-					Reader: bufio.NewReader(conn),
-				}
-			},
-		},
+			}
+			conn, err := net.DialTimeout("tcp", addr, timeout)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.TcpConn{
+				Conn:   conn,
+				Reader: bufio.NewReader(conn),
+			}
+		}),
 		"tcp_read": {
 			Fn: func(args ...object.Object) object.Object {
 				if len(args) < 1 || len(args) > 2 {
@@ -295,7 +297,10 @@ func init() {
 				if strObj, ok := args[1].(*object.String); ok {
 					data = []byte(strObj.Value)
 				} else if bytesObj, ok := args[1].(*object.Bytes); ok {
-					data = bytesObj.Value
+					bytesObj.Mu.RLock()
+					data = make([]byte, len(bytesObj.Value))
+					copy(data, bytesObj.Value)
+					bytesObj.Mu.RUnlock()
 				} else {
 					data = []byte(args[1].Inspect())
 				}
@@ -370,51 +375,48 @@ func init() {
 				return &object.String{Value: conn.LocalAddr()}
 			},
 		},
-		"net_listen_udp": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("net_listen_udp requires 1 argument (addr). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				pc, err := net.ListenPacket("udp", addr)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.UdpSocket{PacketConn: pc}
-			},
-		},
-		"udp_listen": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("udp_listen requires 1 argument (addr). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				pc, err := net.ListenPacket("udp", addr)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.UdpSocket{PacketConn: pc}
-			},
-		},
-		"udp_connect": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				conn, err := net.Dial("udp", addr)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.UdpSocket{Conn: conn}
-			},
-		},
+		"net_listen_udp": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("net_listen_udp requires 1 argument (addr). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			pc, err := net.ListenPacket("udp", addr)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.UdpSocket{PacketConn: pc}
+		}),
+		"udp_listen": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("udp_listen requires 1 argument (addr). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			pc, err := net.ListenPacket("udp", addr)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.UdpSocket{PacketConn: pc}
+		}),
+		"udp_connect": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			conn, err := net.Dial("udp", addr)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.UdpSocket{Conn: conn}
+		}),
 		"udp_send_to": {
 			Fn: func(args ...object.Object) object.Object {
 				if len(args) != 3 {
@@ -428,7 +430,10 @@ func init() {
 				if strObj, ok := args[1].(*object.String); ok {
 					data = []byte(strObj.Value)
 				} else if bytesObj, ok := args[1].(*object.Bytes); ok {
-					data = bytesObj.Value
+					bytesObj.Mu.RLock()
+					data = make([]byte, len(bytesObj.Value))
+					copy(data, bytesObj.Value)
+					bytesObj.Mu.RUnlock()
 				} else {
 					data = []byte(args[1].Inspect())
 				}
@@ -501,249 +506,260 @@ func init() {
 				return &object.Error{Message: "timeout must be an integer (ms)"}
 			},
 		},
-		"tls_dial": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
+		"tls_dial": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 4 {
+				return &object.Error{Message: fmt.Sprintf("tls_dial requires 1 to 4 arguments (addr, [host_name], [timeout_ms], [opts]). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			hostName := ""
+			if len(args) >= 2 && args[1] != Null {
+				if sObj, ok := args[1].(*object.String); ok {
+					hostName = sObj.Value
+				} else {
+					hostName = args[1].Inspect()
 				}
-				if len(args) < 1 || len(args) > 4 {
-					return &object.Error{Message: fmt.Sprintf("tls_dial requires 1 to 4 arguments (addr, [host_name], [timeout_ms], [opts]). got=%d", len(args))}
+			}
+			var timeoutMs int64 = 10000
+			if len(args) >= 3 && args[2] != Null {
+				if iObj, ok := args[2].(*object.Integer); ok && iObj.Value > 0 {
+					timeoutMs = iObj.Value
 				}
-				addr := parseNetAddr(args[0])
-				hostName := ""
-				if len(args) >= 2 && args[1] != Null {
-					if sObj, ok := args[1].(*object.String); ok {
-						hostName = sObj.Value
-					} else {
-						hostName = args[1].Inspect()
-					}
-				}
-				var timeoutMs int64 = 10000
-				if len(args) >= 3 && args[2] != Null {
-					if iObj, ok := args[2].(*object.Integer); ok && iObj.Value > 0 {
-						timeoutMs = iObj.Value
-					}
-				}
-				insecure := false
-				if len(args) >= 4 {
-					if bObj, ok := args[3].(*object.Boolean); ok {
-						insecure = bObj.Value
-					} else if hObj, ok := args[3].(*object.Hash); ok {
-						for _, pair := range hObj.Pairs {
-							if pair.Key.Inspect() == "insecure_skip_verify" {
-								if b, ok := pair.Value.(*object.Boolean); ok {
-									insecure = b.Value
-								}
+			}
+			insecure := false
+			if len(args) >= 4 {
+				if bObj, ok := args[3].(*object.Boolean); ok {
+					insecure = bObj.Value
+				} else if hObj, ok := args[3].(*object.Hash); ok {
+					hObj.Mu.RLock()
+					for _, pair := range hObj.Pairs {
+						if pair.Key.Inspect() == "insecure_skip_verify" {
+							if b, ok := pair.Value.(*object.Boolean); ok {
+								insecure = b.Value
 							}
 						}
 					}
+					hObj.Mu.RUnlock()
 				}
-				conn, err := dialTLS(addr, hostName, timeoutMs, insecure)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return conn
-			},
-		},
-		"tls_listen": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("tls_listen requires 1 argument (addr). got=%d", len(args))}
-				}
-				addr := parseNetAddr(args[0])
-				cert, err := generateSelfSignedCert()
-				if err != nil {
-					return &object.Error{Message: fmt.Sprintf("generating cert failed: %s", err)}
-				}
-				tlsConf := &tls.Config{
-					Certificates: []tls.Certificate{cert},
-					MinVersion:   tls.VersionTLS12,
-				}
-				l, err := tls.Listen("tcp", addr, tlsConf)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.TcpServer{Listener: l}
-			},
-		},
-		"http_get": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
-				}
-				urlStr := args[0].Inspect()
-				if sObj, ok := args[0].(*object.String); ok {
-					urlStr = sObj.Value
-				}
-				var headers object.Object
-				if len(args) == 2 {
-					headers = args[1]
-				}
-				return executeHttpRequest("GET", urlStr, "", headers, 0)
-			},
-		},
-		"http_post": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) < 2 || len(args) > 3 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 2 or 3", len(args))}
-				}
-				urlStr := args[0].Inspect()
-				if sObj, ok := args[0].(*object.String); ok {
-					urlStr = sObj.Value
-				}
-				bodyStr := ""
-				if sObj, ok := args[1].(*object.String); ok {
-					bodyStr = sObj.Value
-				} else {
-					jsonData, _ := json.Marshal(bramandObjectToNative(args[1]))
-					bodyStr = string(jsonData)
-				}
-				var headers object.Object
-				if len(args) == 3 {
-					headers = args[2]
-				}
-				return executeHttpRequest("POST", urlStr, bodyStr, headers, 0)
-			},
-		},
-		"http_put": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) < 2 || len(args) > 3 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 2 or 3", len(args))}
-				}
-				urlStr := args[0].Inspect()
-				if sObj, ok := args[0].(*object.String); ok {
-					urlStr = sObj.Value
-				}
-				bodyStr := ""
-				if sObj, ok := args[1].(*object.String); ok {
-					bodyStr = sObj.Value
-				} else {
-					jsonData, _ := json.Marshal(bramandObjectToNative(args[1]))
-					bodyStr = string(jsonData)
-				}
-				var headers object.Object
-				if len(args) == 3 {
-					headers = args[2]
-				}
-				return executeHttpRequest("PUT", urlStr, bodyStr, headers, 0)
-			},
-		},
-		"http_delete": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
-				}
-				urlStr := args[0].Inspect()
-				if sObj, ok := args[0].(*object.String); ok {
-					urlStr = sObj.Value
-				}
-				var headers object.Object
-				if len(args) == 2 {
-					headers = args[1]
-				}
-				return executeHttpRequest("DELETE", urlStr, "", headers, 0)
-			},
-		},
-		"http_request": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
-				}
-				opts, ok := args[0].(*object.Hash)
-				if !ok {
-					return &object.Error{Message: "argument to http_request must be Hash"}
-				}
-				method := "GET"
-				urlStr := ""
-				bodyStr := ""
-				var headers object.Object
-				var timeoutMs int64
+			}
+			conn, err := dialTLS(addr, hostName, timeoutMs, insecure)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return conn
+		}),
+		"tls_listen": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("tls_listen requires 1 argument (addr). got=%d", len(args))}
+			}
+			addr := parseNetAddr(args[0])
+			cert, err := generateSelfSignedCert()
+			if err != nil {
+				return &object.Error{Message: fmt.Sprintf("generating cert failed: %s", err)}
+			}
+			tlsConf := &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS12,
+			}
+			l, err := tls.Listen("tcp", addr, tlsConf)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.TcpServer{Listener: l}
+		}),
+		"http_get": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
+			}
+			urlStr := args[0].Inspect()
+			if sObj, ok := args[0].(*object.String); ok {
+				urlStr = sObj.Value
+			}
+			var headers object.Object
+			if len(args) == 2 {
+				headers = args[1]
+			}
+			return executeHttpRequest("GET", urlStr, "", headers, 0)
+		}),
+		"http_post": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 2 || len(args) > 3 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 2 or 3", len(args))}
+			}
+			urlStr := args[0].Inspect()
+			if sObj, ok := args[0].(*object.String); ok {
+				urlStr = sObj.Value
+			}
+			bodyStr := ""
+			if sObj, ok := args[1].(*object.String); ok {
+				bodyStr = sObj.Value
+			} else {
+				jsonData, _ := json.Marshal(bramandObjectToNative(args[1]))
+				bodyStr = string(jsonData)
+			}
+			var headers object.Object
+			if len(args) == 3 {
+				headers = args[2]
+			}
+			return executeHttpRequest("POST", urlStr, bodyStr, headers, 0)
+		}),
+		"http_put": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 2 || len(args) > 3 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 2 or 3", len(args))}
+			}
+			urlStr := args[0].Inspect()
+			if sObj, ok := args[0].(*object.String); ok {
+				urlStr = sObj.Value
+			}
+			bodyStr := ""
+			if sObj, ok := args[1].(*object.String); ok {
+				bodyStr = sObj.Value
+			} else {
+				jsonData, _ := json.Marshal(bramandObjectToNative(args[1]))
+				bodyStr = string(jsonData)
+			}
+			var headers object.Object
+			if len(args) == 3 {
+				headers = args[2]
+			}
+			return executeHttpRequest("PUT", urlStr, bodyStr, headers, 0)
+		}),
+		"http_delete": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
+			}
+			urlStr := args[0].Inspect()
+			if sObj, ok := args[0].(*object.String); ok {
+				urlStr = sObj.Value
+			}
+			var headers object.Object
+			if len(args) == 2 {
+				headers = args[1]
+			}
+			return executeHttpRequest("DELETE", urlStr, "", headers, 0)
+		}),
+		"http_request": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
+			}
+			opts, ok := args[0].(*object.Hash)
+			if !ok {
+				return &object.Error{Message: "argument to http_request must be Hash"}
+			}
+			method := "GET"
+			urlStr := ""
+			bodyStr := ""
+			var bodyObj object.Object
+			hasBodyObj := false
+			var headers object.Object
+			var timeoutMs int64
 
-				for _, p := range opts.Pairs {
-					k := p.Key.Inspect()
-					switch k {
-					case "method":
-						method = strings.ToUpper(p.Value.Inspect())
-						if s, ok := p.Value.(*object.String); ok {
-							method = strings.ToUpper(s.Value)
-						}
-					case "url":
-						urlStr = p.Value.Inspect()
-						if s, ok := p.Value.(*object.String); ok {
-							urlStr = s.Value
-						}
-					case "body":
-						if s, ok := p.Value.(*object.String); ok {
-							bodyStr = s.Value
-						} else {
-							b, _ := json.Marshal(bramandObjectToNative(p.Value))
-							bodyStr = string(b)
-						}
-					case "headers":
-						headers = p.Value
-					case "timeout":
-						if i, ok := p.Value.(*object.Integer); ok {
-							timeoutMs = i.Value
-						}
+			opts.Mu.RLock()
+			for _, p := range opts.Pairs {
+				k := p.Key.Inspect()
+				switch k {
+				case "method":
+					method = strings.ToUpper(p.Value.Inspect())
+					if s, ok := p.Value.(*object.String); ok {
+						method = strings.ToUpper(s.Value)
+					}
+				case "url":
+					urlStr = p.Value.Inspect()
+					if s, ok := p.Value.(*object.String); ok {
+						urlStr = s.Value
+					}
+				case "body":
+					if s, ok := p.Value.(*object.String); ok {
+						bodyStr = s.Value
+					} else {
+						bodyObj = p.Value
+						hasBodyObj = true
+					}
+				case "headers":
+					headers = p.Value
+				case "timeout":
+					if i, ok := p.Value.(*object.Integer); ok {
+						timeoutMs = i.Value
 					}
 				}
-				if urlStr == "" {
-					return &object.Error{Message: "http_request requires 'url' field"}
-				}
-				return executeHttpRequest(method, urlStr, bodyStr, headers, timeoutMs)
-			},
-		},
+			}
+			opts.Mu.RUnlock()
+
+			if hasBodyObj {
+				b, _ := json.Marshal(bramandObjectToNative(bodyObj))
+				bodyStr = string(b)
+			}
+			if urlStr == "" {
+				return &object.Error{Message: "http_request requires 'url' field"}
+			}
+			return executeHttpRequest(method, urlStr, bodyStr, headers, timeoutMs)
+		}),
 		"http_server": {
 			Fn: func(args ...object.Object) object.Object {
 				return object.NewHttpServer()
 			},
 		},
-		"ws_connect": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
+		"ws_connect": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) != 1 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
+			}
+			u := args[0].Inspect()
+			if sObj, ok := args[0].(*object.String); ok {
+				u = sObj.Value
+			}
+			conn, err := object.WsConnect(u)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return conn
+		}),
+		"ws_server": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if err := vmCheckPermission(vmCtx, PermNet); err != nil {
+				return &object.Error{Message: err.Error(), Fatal: true}
+			}
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
+			}
+			addr := args[0].Inspect()
+			if sObj, ok := args[0].(*object.String); ok {
+				addr = sObj.Value
+			} else if iObj, ok := args[0].(*object.Integer); ok {
+				addr = fmt.Sprintf("127.0.0.1:%d", iObj.Value)
+			}
+			path := "/"
+			if len(args) == 2 {
+				if pObj, ok := args[1].(*object.String); ok {
+					path = pObj.Value
 				}
-				u := args[0].Inspect()
-				if sObj, ok := args[0].(*object.String); ok {
-					u = sObj.Value
-				}
-				conn, err := object.WsConnect(u)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return conn
-			},
-		},
-		"ws_server": {
-			Fn: func(args ...object.Object) object.Object {
-				if err := CheckPermission(PermNet); err != nil {
-					return &object.Error{Message: err.Error(), Fatal: true}
-				}
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
-				}
-				addr := args[0].Inspect()
-				if sObj, ok := args[0].(*object.String); ok {
-					addr = sObj.Value
-				} else if iObj, ok := args[0].(*object.Integer); ok {
-					addr = fmt.Sprintf("127.0.0.1:%d", iObj.Value)
-				}
-				path := "/"
-				if len(args) == 2 {
-					if pObj, ok := args[1].(*object.String); ok {
-						path = pObj.Value
-					}
-				}
-				l, err := net.Listen("tcp", addr)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return &object.WsServer{Listener: l, Path: path}
-			},
-		},
+			}
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return &object.WsServer{Listener: l, Path: path}
+		}),
 	})
 }
 
@@ -759,16 +775,21 @@ func executeHttpRequest(method, urlStr, bodyStr string, headersObj object.Object
 	}
 
 	if hObj, ok := headersObj.(*object.Hash); ok {
+		hObj.Mu.RLock()
 		for _, pair := range hObj.Pairs {
 			req.Header.Set(pair.Key.Inspect(), pair.Value.Inspect())
 		}
+		hObj.Mu.RUnlock()
 	}
 
 	timeout := 15 * time.Second
 	if timeoutMs > 0 {
 		timeout = time.Duration(timeoutMs) * time.Millisecond
 	}
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: sharedHTTPTransport,
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -776,9 +797,12 @@ func executeHttpRequest(method, urlStr, bodyStr string, headersObj object.Object
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
 	if err != nil {
 		return &object.Error{Message: fmt.Sprintf("reading response body failed: %s", err)}
+	}
+	if len(respBytes) > maxHTTPResponseBytes {
+		return &object.Error{Message: "http response body exceeds 64MB limit"}
 	}
 	respBody := string(respBytes)
 

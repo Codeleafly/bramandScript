@@ -1,0 +1,558 @@
+// tests/regression_stdlib_audit_test.bmd
+// Regression test suite for BramandScript Pure .bmd Standard Library Audit (M5)
+// Covers [STD-01]..[STD-08] and [STD-10] stdlib fixes.
+
+import "std/net/middleware" as mw;
+import "std/net/context" as net_ctx;
+import "std/io" as io;
+import "std/circuitbreaker" as cb;
+import "std/dataframe" as df_mod;
+import "std/http" as http;
+import "std/http/parser" as http_parser;
+import "std/http/client" as http_client;
+import "std/https/client" as https_client;
+import "std/ws" as ws;
+import "std/ws/frame" as ws_frame;
+import "std/ws/handshake" as ws_hs;
+import "std/ws/client" as ws_client;
+import "std/dns" as dns;
+import "std/dns/packet" as dns_pkt;
+import "std/net" as net;
+import "std/math/tensor" as tensor;
+import "std/math/decimal" as dec;
+import "std/math/opt" as opt;
+import "std/math/sparse" as sparse;
+import "std/math/calculus" as calc;
+import "std/math/decomp" as decomp;
+import "std/ml" as ml;
+import "std/tui/table" as tui_table;
+import "std/tui/style" as tui_style;
+import "std/datetime" as dt;
+import "std/db/doc" as doc_db;
+import "std/db/kv" as kv_db;
+import "std/semaphore" as sem;
+import "std/retry" as retry_mod;
+import "std/collections" as coll;
+import "std/strings" as strings;
+
+describe("[STD-01] Callable Type Checks (CLOSURE/FUNCTION/BUILTIN)", fn() {
+    test("net/middleware auth_bearer accepts user closure validator", fn() {
+        let auth = mw.auth_bearer(fn(tok, ctx) {
+            return tok == "secret_42";
+        });
+        let req_ok = {
+            "method": "GET",
+            "url": "/secure",
+            "headers": { "authorization": "Bearer secret_42" }
+        };
+        let ctx_ok = net_ctx.new_context(req_ok, null);
+        let next_called = false;
+        auth(ctx_ok, fn() {
+            next_called = true;
+            return "ok";
+        });
+        assert_eq(next_called, true);
+        assert_eq(ctx_ok.res_status, 200);
+    });
+
+    test("io.pipe accepts closure callback as third argument", fn() {
+        let reader = io.BufferReader("BramandPipe");
+        let writer = io.BufferWriter();
+        let cb_total = 0;
+        io.pipe(reader, writer, fn(err, total) {
+            cb_total = total;
+        });
+        assert_eq(cb_total, 11);
+        assert_eq(writer.to_string(), "BramandPipe");
+    });
+
+    test("circuitbreaker invokes closure fallback when OPEN", fn() {
+        let breaker = cb.new({ "failure_threshold": 1, "reset_timeout": 5000 });
+        breaker.trip();
+        let res = breaker.execute(fn() { return "primary"; }, fn() { return "fallback_val"; });
+        assert_eq(res["ok"], true);
+        assert_eq(res["fallback_used"], true);
+        assert_eq(res["result"], "fallback_val");
+    });
+
+    test("dataframe add_column accepts closure mapper", fn() {
+        let df = df_mod.from_records([{ "x": 3 }, { "x": 7 }]);
+        let df2 = df.add_column("x2", fn(r) { return r["x"] * 2; });
+        assert_eq(df2.rows[0]["x2"], 6);
+        assert_eq(df2.rows[1]["x2"], 14);
+    });
+});
+
+describe("[STD-02] HTTP/HTTPS Unicode Content-Length, Chunked, and IPv6 URLs", fn() {
+    test("http/parser handles UTF-8 multi-byte Content-Length in bytes", fn() {
+        let body = "✦✦"; // 2 runes, 6 UTF-8 bytes
+        let byte_len = len(bytes(body));
+        assert_eq(byte_len, 6);
+
+        let req_wire = http_parser.format_request({
+            "method": "POST",
+            "path": "/utf8",
+            "headers": { "Host": "localhost" },
+            "body": body
+        });
+        assert(contains(req_wire, "Content-Length: 6\r\n"));
+
+        let parsed_req = http_parser.parse_request(req_wire + "TRAILING");
+        assert_eq(parsed_req["body"], body);
+
+        let resp_wire = http_parser.format_response(200, {}, body);
+        assert(contains(resp_wire, "Content-Length: 6\r\n"));
+        let parsed_resp = http_parser.parse_response(resp_wire + "EXTRA");
+        assert_eq(parsed_resp["body"], body);
+    });
+
+    test("http/parser decodes Transfer-Encoding: chunked responses and requests", fn() {
+        let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n7;ext=1\r\n World!\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let resp = http_parser.parse_response(wire);
+        assert(resp != null);
+        assert_eq(resp["status"], 200);
+        assert_eq(resp["body"], "Hello World!");
+    });
+
+    test("http/client and https/client parse_url handle IPv6 [::1]:port and queries", fn() {
+        let u1 = http_client.parse_url("http://[::1]:8080/api/v1");
+        assert_eq(u1["host"], "::1");
+        assert_eq(u1["port"], 8080);
+        assert_eq(u1["path"], "/api/v1");
+        assert_eq(u1["host_port"], "[::1]:8080");
+
+        let u2 = https_client.parse_url("https://[::1]/status?ok=1");
+        assert_eq(u2["host"], "::1");
+        assert_eq(u2["port"], 443);
+        assert_eq(u2["path"], "/status?ok=1");
+
+        let u3 = http_client.parse_url("http://[::1]:9090?q=1");
+        assert_eq(u3["host"], "::1");
+        assert_eq(u3["port"], 9090);
+        assert_eq(u3["path"], "/?q=1");
+    });
+
+    test("Live HTTP server & client handle UTF-8 multi-byte bodies without hanging", fn() {
+        let srv = http.create_server(fn(req, res) {
+            res.status(200).send("✦:" + req.body);
+        });
+        let port = 29911;
+        srv.listen(port);
+        sleep(40);
+
+        let r = http.post("http://127.0.0.1:" + str(port) + "/echo", "Namaste ✦");
+        assert_eq(r["status"], 200);
+        assert_eq(r["body"], "✦:Namaste ✦");
+        srv.close();
+    });
+});
+
+describe("[STD-03] WebSocket Fragmentation, Binary Payloads, and Early Reply Buffering", fn() {
+    test("ws/frame rejects 64-bit MSB set and fragmented control frames", fn() {
+        let bad64 = bytes(10);
+        bad64[0] = 0x81;
+        bad64[1] = 127;
+        bad64[2] = 0x80; // MSB set (invalid per RFC 6455)
+        let d1 = ws_frame.decode_frame(bad64);
+        assert_eq(d1["valid"], false);
+        assert_eq(d1["fatal"], true);
+
+        let bad_ctrl = ws_frame.encode_frame("ping", ws_frame.OP_PING, false, null, false);
+        let d2 = ws_frame.decode_frame(bad_ctrl);
+        assert_eq(d2["valid"], false);
+        assert_eq(d2["fatal"], true);
+    });
+
+    test("ws/handshake validates Sec-WebSocket-Accept against client key", fn() {
+        let k = "dGhlIHNhbXBsZSBub25jZQ==";
+        let bad_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid==\r\n\r\n";
+        let p = ws_hs.parse_handshake_response(bad_resp, k);
+        assert_eq(p["valid"], false);
+
+        let ok_resp = ws_hs.build_server_handshake(ws_hs.compute_accept_key(k));
+        let p2 = ws_hs.parse_handshake_response(ok_resp, k);
+        assert_eq(p2["valid"], true);
+    });
+
+    test("ws/client parses IPv6 [::1]:port URLs", fn() {
+        let u = ws_client.parse_ws_url("wss://[::1]:8443/live");
+        assert_eq(u["host"], "::1");
+        assert_eq(u["port"], 8443);
+        assert_eq(u["path"], "/live");
+        assert_eq(u["is_tls"], true);
+    });
+
+    test("Live WebSocket continuation fragmentation and binary payload_bytes preservation", fn() {
+        let port = 29912;
+        let srv_msgs = [];
+        let srv = ws.create_server(port, fn(conn) {
+            conn.on("message", fn(msg) {
+                push(srv_msgs, msg);
+                if (type(msg) == "BYTES") {
+                    conn.send_binary(msg);
+                } else {
+                    conn.send("ACK:" + msg);
+                }
+            });
+        });
+        sleep(40);
+
+        let client_msgs = [];
+        let client = ws.connect("ws://127.0.0.1:" + str(port) + "/frag");
+        client.on("message", fn(m) {
+            push(client_msgs, m);
+        });
+        sleep(30);
+
+        // Send fragmented text message: "Hello " (FIN=0, OP_TEXT) + "World" (FIN=1, OP_CONT)
+        let f1 = ws_frame.encode_frame("Hello ", ws_frame.OP_TEXT, true, null, false);
+        let f2 = ws_frame.encode_frame("World", ws_frame.OP_CONT, true, null, true);
+        tcp_write(client["conn"], f1 + f2);
+
+        // Send binary message with non-UTF-8 bytes [0xFF, 0x00, 0xFE, 0x80]
+        let bin_payload = bytes([0xFF, 0x00, 0xFE, 0x80]);
+        client.send_binary(bin_payload);
+
+        let waited = 0;
+        while (waited < 1000 && len(client_msgs) < 2) {
+            sleep(20);
+            waited = waited + 20;
+        }
+
+        srv.close();
+        client.close();
+
+        assert_eq(len(client_msgs), 2);
+        assert_eq(client_msgs[0], "ACK:Hello World");
+        assert_eq(type(client_msgs[1]), "BYTES");
+        assert_eq(len(client_msgs[1]), 4);
+        assert_eq(client_msgs[1][0], 0xFF);
+        assert_eq(client_msgs[1][1], 0x00);
+        assert_eq(client_msgs[1][2], 0xFE);
+        assert_eq(client_msgs[1][3], 0x80);
+    });
+});
+
+describe("[STD-04] DNS Packet Codec and Resolver Security", fn() {
+    test("Rejects labels > 63 bytes and compression pointer loops", fn() {
+        let long_lbl = strings.repeat("a", 64);
+        assert_eq(dns_pkt.encode_qname(long_lbl + ".com"), null);
+
+        // Label byte 64 (0x40) invalid in decode_qname
+        let bad_label_pkt = bytes([64, 65, 65, 0]);
+        let d_lbl = dns_pkt.decode_qname(bad_label_pkt, 0);
+        assert_eq(d_lbl["valid"], false);
+
+        // Self-referencing pointer loop at offset 0: 0xC0 0x00
+        let loop_pkt = bytes([0xC0, 0x00]);
+        let d_loop = dns_pkt.decode_qname(loop_pkt, 0);
+        assert_eq(d_loop["valid"], false);
+    });
+
+    test("Decodes NS, PTR, MX, and multi-chunk TXT records", fn() {
+        let long_txt = strings.repeat("Z", 300); // > 255 bytes => 2 TXT chunks
+        let wire = dns_pkt.encode_response({
+            "id": 0x1234,
+            "questions": [{ "name": "example.org", "type": dns.TYPE_MX }],
+            "answers": [
+                { "name": "example.org", "type": dns.TYPE_NS, "ttl": 300, "data": "ns1.example.org" },
+                { "name": "1.0.0.127.in-addr.arpa", "type": dns.TYPE_PTR, "ttl": 300, "data": "localhost" },
+                { "name": "example.org", "type": dns.TYPE_MX, "ttl": 300, "data": { "preference": 10, "exchange": "mail.example.org" } },
+                { "name": "example.org", "type": dns.TYPE_TXT, "ttl": 300, "data": long_txt }
+            ]
+        });
+        let dec = dns_pkt.decode_response(wire);
+        assert(dec != null);
+        assert_eq(len(dec["answers"]), 4);
+        assert_eq(dec["answers"][0]["data"], "ns1.example.org");
+        assert_eq(dec["answers"][1]["data"], "localhost");
+        assert_eq(dec["answers"][2]["data"], "10 mail.example.org");
+        assert_eq(dec["answers"][2]["preference"], 10);
+        assert_eq(dec["answers"][2]["exchange"], "mail.example.org");
+        assert_eq(dec["answers"][3]["data"], long_txt);
+    });
+
+    test("set_cache populates full_records and resolver rejects mismatched TX-ID", fn() {
+        dns.clear_cache();
+        dns.set_cache("cached.example", dns.TYPE_A, ["10.20.30.40"], 60);
+        let recs = dns.resolve_records("cached.example", dns.TYPE_A);
+        assert_eq(len(recs), 1);
+        assert_eq(recs[0]["data"], "10.20.30.40");
+        dns.clear_cache();
+
+        // Mock UDP server replying with wrong TX-ID
+        let port = 29913;
+        let sock = net.create_udp_socket("127.0.0.1:" + str(port));
+        spawn fn() {
+            let req = sock.recv_from(4096);
+            if (req != null && req["data"] != null) {
+                let dec = dns.decode_response(req["data"]);
+                let spoof = dns.encode_response({
+                    "id": (dec["id"] + 1) % 65535,
+                    "questions": dec["questions"],
+                    "answers": [{ "name": "spoof.test", "type": dns.TYPE_A, "ttl": 60, "data": "6.6.6.6" }]
+                });
+                sock.send_to(spoof, req["addr"]);
+            }
+        }();
+        sleep(30);
+        let res = dns.resolve("spoof.test", dns.TYPE_A, "127.0.0.1:" + str(port), 500);
+        sock.close();
+        assert_eq(len(res), 0);
+    });
+});
+
+describe("[STD-05] std/math Precision and Edge Case Fixes", fn() {
+    test("Tensor.div, broadcast_div, and shape checks", fn() {
+        let t1 = tensor.from_array([10.0, 20.0, 30.0]);
+        let t2 = tensor.from_array([2.0, 4.0, 5.0]);
+        let q = t1.div(t2);
+        assert_eq(q.data, [5.0, 5.0, 6.0]);
+
+        let t3 = tensor.from_array([2.0, 5.0]);
+        assert_eq(t1.add(t3), null);
+        assert_eq(t1.div(t3), null);
+
+        let b1 = tensor.from_array([[10.0, 20.0], [30.0, 40.0]]);
+        let b2 = tensor.from_array([2.0, 5.0]);
+        let bd = tensor.broadcast_div(b1, b2);
+        assert_eq(bd.get([0, 0]), 5.0);
+        assert_eq(bd.get([0, 1]), 4.0);
+        assert_eq(bd.get([1, 0]), 15.0);
+        assert_eq(bd.get([1, 1]), 8.0);
+    });
+
+    test("Decimal ROUND_HALF_EVEN, negative rounding, and negative-shift div", fn() {
+        let d_even1 = dec.decimal("2.5").round(0, dec.ROUND_HALF_EVEN);
+        let d_even2 = dec.decimal("3.5").round(0, dec.ROUND_HALF_EVEN);
+        assert_eq(d_even1.to_string(), "2");
+        assert_eq(d_even2.to_string(), "4");
+
+        let d_neg = dec.decimal("-0.5").round(0, dec.ROUND_HALF_UP);
+        assert_eq(d_neg.to_string(), "-1");
+
+        // shift < 0: 1.000 / 3.000 to scale 1 -> shift = 1 + 3 - 3 = 1;
+        // 100.00 / 3.00 to scale 0 -> shift = 0 + 2 - 2 = 0;
+        // 1.0000 / 3.0 to scale 1 -> shift = 1 + 1 - 4 = -2 (< 0)
+        let num = dec.decimal("1.0000");
+        let den = dec.decimal("3.0");
+        let q = num.div(den, 1, dec.ROUND_HALF_UP);
+        assert_eq(q.to_string(), "0.3");
+
+        let q_tie = dec.decimal("5.000").div(dec.decimal("2.0"), 0, dec.ROUND_HALF_EVEN);
+        assert_eq(q_tie.to_string(), "2");
+    });
+
+    test("opt.root_brent converges on skewed asymmetric brackets", fn() {
+        let f = fn(x) { return (x * x * x) - (2.0 * x) - 5.0; };
+        let res = opt.root_brent(f, 1.0, 4.0);
+        assert_eq(res["converged"], true);
+        assert(abs(f(res["root"])) < 0.00001);
+    });
+
+    test("opt.root_brent never steps outside bracket when p < 0", fn() {
+        let f = fn(x) { return sqrt(x) - 0.5; };
+        let res = opt.root_brent(f, 3.0, 0.0, 0.0000001, 100);
+        assert_eq(res["converged"], true);
+        assert(abs(res["root"] - 0.25) < 0.00001);
+    });
+
+    test("sparse csr_from_dense preserves tiny values and csr_add works sparsely", fn() {
+        let a = sparse.csr_from_dense([[1e-13, 0.0], [0.0, 2.0]]);
+        assert_eq(a.nnz(), 2);
+        assert_eq(a.get(0, 0), 1e-13);
+
+        let b = sparse.csr_from_dense([[0.0, 3.0], [0.0, -2.0]]);
+        let c = sparse.csr_add(a, b);
+        assert_eq(c.get(0, 0), 1e-13);
+        assert_eq(c.get(0, 1), 3.0);
+        assert_eq(c.get(1, 1), 0.0);
+        assert_eq(c.nnz(), 2);
+    });
+
+    test("calculus zero-width intervals and decomp singular/empty guards", fn() {
+        let f = fn(x) { return x * x; };
+        assert_eq(calc.integrate_simpson(f, 3.0, 3.0, 10), 0.0);
+        assert_eq(calc.integrate_trapezoid(f, 3.0, 3.0, 10), 0.0);
+        assert_eq(calc.integrate_gauss(f, 3.0, 3.0), 0.0);
+        assert_eq(calc.integrate_adaptive(f, 3.0, 3.0), 0.0);
+
+        assert_eq(decomp.solve_linear_system([[1.0, 2.0], [2.0, 4.0]], [3.0, 6.0]), null);
+        assert_eq(decomp.lu_decompose([]), null);
+    });
+});
+
+describe("[STD-06] std/ml/autograd Width-1 Hidden Layer and Backward Guards", fn() {
+    test("MLP with width-1 hidden layer [1, 2] and [1, 1] runs forward and backward", fn() {
+        let m12 = ml.new_mlp(2, [1, 2]);
+        let out12 = m12.call([0.5, -0.3]);
+        assert_eq(type(out12), "ARRAY");
+        assert_eq(len(out12), 2);
+        let loss12 = ml.mse_loss(out12, [1.0, 0.0]);
+        m12.zero_grad();
+        loss12.backward();
+
+        let m11 = ml.new_mlp(2, [1, 1]);
+        let out11 = m11.call([0.5, -0.3]);
+        assert_eq(type(out11), "HASH");
+        m11.zero_grad();
+        out11.backward();
+    });
+
+    test("pow_val backward handles 0.0 base with 0.0 and 1.0 exponent safely", fn() {
+        let x0 = ml.val(0.0);
+        let p0 = x0.pow_val(0.0);
+        p0.backward();
+        assert_eq(x0.grad, 0.0);
+
+        let x1 = ml.val(0.0);
+        let p1 = x1.pow_val(1.0);
+        p1.backward();
+        assert_eq(x1.grad, 1.0);
+    });
+});
+
+describe("[STD-07 & STD-08] TUI Table and Datetime Fixes", fn() {
+    test("tui/table and tui/style guard empty headers and negative max_len", fn() {
+        assert_eq(tui_table.render_table([], [], null), "");
+        assert_eq(tui_style.truncate("abcdef", -2, "..."), "");
+        assert_eq(tui_style.truncate("abcdef", 0, "..."), "");
+    });
+
+    test("datetime duration float division and 4-digit year padding", fn() {
+        let dur = dt.duration(1500);
+        assert_eq(dur["total_seconds"], 1.5);
+
+        let d_early = dt.new(476, 9, 4);
+        assert_eq(type(d_early), "HASH");
+        assert_eq(d_early["year"], 476);
+        assert_eq(d_early["month"], 9);
+        assert_eq(d_early["day"], 4);
+    });
+});
+
+describe("[STD-10] DB, Concurrency, Collections, DataFrame, Strings, IO Edge Cases", fn() {
+    test("db/doc handles update(null) and id_counter after remove + reload", fn() {
+        let fpath = "scratch_reg_doc_audit.json";
+        if file_exists(fpath) { delete_file(fpath); }
+
+        let col = doc_db.create_collection("items", fpath);
+        let d1 = col.insert({ "name": "a" });
+        let d2 = col.insert({ "name": "b" });
+        let d3 = col.insert({ "name": "c" });
+        assert_eq(col.update({ "name": "a" }, null), 0);
+        col.remove({ "name": "a" });
+
+        let reloaded = doc_db.create_collection("items", fpath);
+        let d4 = reloaded.insert({ "name": "d" });
+        assert(d4["_id"] != d2["_id"]);
+        assert(d4["_id"] != d3["_id"]);
+
+        if file_exists(fpath) { delete_file(fpath); }
+    });
+
+    test("semaphore concurrent acquire/release and over-release safety", fn() {
+        let s = sem.new(2);
+        assert_eq(s.available(), 2);
+        assert_eq(s.release(), false);
+        assert_eq(s.try_acquire(), true);
+        assert_eq(s.try_acquire(), true);
+        assert_eq(s.try_acquire(), false);
+        assert_eq(s.release(), true);
+        assert_eq(s.release(), true);
+        assert_eq(s.release(), false);
+
+        let ch = chan(4);
+        let active = 0;
+        let max_seen = 0;
+        let m = mutex();
+        let i = 0;
+        while i < 4 {
+            spawn fn() {
+                s.with_permit(fn() {
+                    m.lock();
+                    active = active + 1;
+                    if active > max_seen { max_seen = active; }
+                    m.unlock();
+                    sleep(15);
+                    m.lock();
+                    active = active - 1;
+                    m.unlock();
+                });
+                ch <- true;
+            }();
+            i = i + 1;
+        }
+        i = 0;
+        while i < 4 { <- ch; i = i + 1; }
+        assert(max_seen <= 2);
+        assert_eq(s.available(), 2);
+    });
+
+    test("circuitbreaker enforces half-open probe limit", fn() {
+        let breaker = cb.new({
+            "failure_threshold": 1,
+            "reset_timeout": 10,
+            "half_open_max_calls": 1
+        });
+        breaker.trip();
+        sleep(25);
+
+        let gate = chan(1);
+        let started = chan(1);
+        let ch = chan(1);
+        spawn fn() {
+            let r = breaker.execute(fn() {
+                started <- true;
+                <- gate;
+                return "probe_ok";
+            });
+            ch <- r;
+        }();
+        <- started;
+        let blocked = breaker.execute(fn() { return "second"; });
+        assert_eq(blocked["ok"], false);
+        assert_eq(blocked["state"], cb.STATE_HALF_OPEN);
+        gate <- true;
+        let probe_res = <- ch;
+        assert_eq(probe_res["ok"], true);
+        assert_eq(probe_res["state"], cb.STATE_CLOSED);
+    });
+
+    test("retry handles max_attempts <= 0 cleanly", fn() {
+        let calls = 0;
+        let r = retry_mod.retry(fn(att) {
+            calls = calls + 1;
+            return "ok";
+        }, { "max_attempts": 0 });
+        assert_eq(r["ok"], false);
+        assert_eq(r["attempts"], 0);
+        assert_eq(calls, 0);
+    });
+
+    test("collections negative drop/take and strings edge cases", fn() {
+        assert_eq(coll.drop([1, 2, 3], -2), [1, 2, 3]);
+        assert_eq(coll.take([1, 2, 3], -2), []);
+
+        assert_eq(strings.truncate("hello", -1, "..."), "");
+        assert_eq(strings.pad_left("x", 3, ""), "  x");
+        assert_eq(strings.slice("✦abc", 0, 2), "✦a");
+    });
+
+    test("dataframe mixed-type sort and io.BufferReader negative read", fn() {
+        let df = df_mod.from_records([
+            { "v": "alpha" },
+            { "v": null },
+            { "v": 10 },
+            { "v": 2 }
+        ]);
+        let sorted = df.sort_by("v", true);
+        assert_eq(len(sorted.rows), 4);
+        assert_eq(sorted.rows[3]["v"], null);
+
+        let br = io.BufferReader("hello");
+        let empty = br.read(-5);
+        assert_eq(empty.length, 0);
+        assert_eq(br.tell(), 0);
+    });
+});

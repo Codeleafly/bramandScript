@@ -2,6 +2,7 @@
 // 100% Self-Hosted Pure BramandScript implementation of WebSocket handshake protocol.
 
 let WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+let MAX_HANDSHAKE_BYTES = 65536;
 
 // Generates a cryptographically secure 16-byte random Base64 client nonce.
 let generate_client_key = fn() {
@@ -80,6 +81,9 @@ let parse_handshake_request = fn(raw_str) {
     if (header_end >= 0) {
         header_part = slice(raw_str, 0, header_end);
     }
+    if (len(bytes(header_part)) > MAX_HANDSHAKE_BYTES) {
+        return {"valid": false, "error": "Handshake headers too large"};
+    }
 
     let lines = split(header_part, "\n");
     if (len(lines) == 0) {
@@ -142,7 +146,7 @@ let parse_handshake_request = fn(raw_str) {
 };
 
 // Parses and validates a server HTTP 101 Switching Protocols response.
-let parse_handshake_response = fn(raw_str) {
+let parse_handshake_response = fn(raw_str, expected_client_key = null) {
     if (raw_str == null || len(raw_str) == 0) {
         return {"valid": false, "error": "Empty response"};
     }
@@ -172,6 +176,9 @@ let parse_handshake_response = fn(raw_str) {
     if (header_end >= 0) {
         header_part = slice(raw_str, 0, header_end);
     }
+    if (len(bytes(header_part)) > MAX_HANDSHAKE_BYTES) {
+        return {"valid": false, "error": "Handshake response headers too large"};
+    }
 
     let lines = split(header_part, "\n");
     if (len(lines) == 0) {
@@ -185,6 +192,9 @@ let parse_handshake_response = fn(raw_str) {
     }
 
     let status_code = int(status_tokens[1]);
+    if (type(status_code) != "INTEGER") {
+        return {"valid": false, "error": "Invalid status code"};
+    }
 
     let headers = {};
     let line_idx = 1;
@@ -210,7 +220,16 @@ let parse_handshake_response = fn(raw_str) {
     }
 
     let accept_key = headers["sec-websocket-accept"];
-    let is_valid = status_code == 101 && accept_key != null;
+    let up = headers["upgrade"];
+    let conn = headers["connection"];
+    let is_ws_up = up != null && to_lower(up) == "websocket";
+    let is_conn_up = conn != null && contains(to_lower(conn), "upgrade");
+    let is_valid = status_code == 101 && accept_key != null && len(accept_key) > 0 && is_ws_up && is_conn_up;
+    if (is_valid && expected_client_key != null) {
+        if (accept_key != compute_accept_key(expected_client_key)) {
+            is_valid = false;
+        }
+    }
 
     return {
         "valid": is_valid,

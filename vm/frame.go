@@ -6,8 +6,9 @@ import (
 )
 
 type ExceptionHandler struct {
-	CatchIP int
-	SP      int
+	CatchIP       int
+	SP            int
+	ContractDepth int
 }
 
 type DeferredCall struct {
@@ -16,12 +17,14 @@ type DeferredCall struct {
 }
 
 type Frame struct {
-	cl          *object.Closure
-	ip          int
-	basePointer int
-	handlers    []ExceptionHandler
-	defers      []DeferredCall
-	contract    *object.PackageContract
+	cl            *object.Closure
+	ip            int
+	basePointer   int
+	handlers      []ExceptionHandler
+	defers        []DeferredCall
+	contract      *object.PackageContract
+	contractDepth int
+	freeEntry     []object.Object
 }
 
 func NewFrame(cl *object.Closure, basePointer int) *Frame {
@@ -38,11 +41,22 @@ func NewFrame(cl *object.Closure, basePointer int) *Frame {
 }
 
 func (f *Frame) Instructions() code.Instructions {
+	if f == nil || f.cl == nil || f.cl.Fn == nil {
+		return nil
+	}
 	return f.cl.Fn.Instructions
 }
 
 func (f *Frame) PushHandler(catchIP, sp int) {
 	f.handlers = append(f.handlers, ExceptionHandler{CatchIP: catchIP, SP: sp})
+}
+
+func (f *Frame) PushHandlerWithContractDepth(catchIP, sp, contractDepth int) {
+	f.handlers = append(f.handlers, ExceptionHandler{
+		CatchIP:       catchIP,
+		SP:            sp,
+		ContractDepth: contractDepth,
+	})
 }
 
 func (f *Frame) PopHandler() (ExceptionHandler, bool) {

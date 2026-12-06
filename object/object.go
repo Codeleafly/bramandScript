@@ -161,7 +161,12 @@ type ReturnValue struct {
 }
 
 func (rv *ReturnValue) Type() ObjectType { return RETURN_VALUE_OBJ }
-func (rv *ReturnValue) Inspect() string  { return rv.Value.Inspect() }
+func (rv *ReturnValue) Inspect() string {
+	if rv == nil || rv.Value == nil {
+		return "null"
+	}
+	return rv.Value.Inspect()
+}
 
 // ---------------- StackFrameInfo ----------------
 type StackFrameInfo struct {
@@ -254,19 +259,25 @@ type Cell struct {
 
 func (c *Cell) Type() ObjectType { return CELL_OBJ }
 func (c *Cell) Inspect() string {
-	c.Mu.RLock()
-	defer c.Mu.RUnlock()
-	if c.Value == nil {
+	if c == nil {
 		return "cell(null)"
 	}
-	return fmt.Sprintf("cell(%s)", c.Value.Inspect())
+	c.Mu.RLock()
+	val := c.Value
+	c.Mu.RUnlock()
+	if val == nil {
+		return "cell(null)"
+	}
+	return fmt.Sprintf("cell(%s)", val.Inspect())
 }
 
 // ---------------- Builtin ----------------
 type BuiltinFunction func(args ...Object) Object
+type BuiltinWithVMFunction func(vmCtx any, args ...Object) Object
 
 type Builtin struct {
-	Fn BuiltinFunction
+	Fn   BuiltinFunction
+	FnVM BuiltinWithVMFunction
 }
 
 func (b *Builtin) Type() ObjectType { return BUILTIN_OBJ }
@@ -281,11 +292,17 @@ type Array struct {
 
 func (a *Array) Type() ObjectType { return ARRAY_OBJ }
 func (a *Array) Inspect() string {
-	return a.inspectDepth(0)
+	if a == nil {
+		return "null"
+	}
+	return a.inspectDepth(0, make(map[any]bool))
 }
 
-func (a *Array) inspectDepth(depth int) string {
-	if depth >= 16 {
+func (a *Array) inspectDepth(depth int, visited map[any]bool) string {
+	if a == nil {
+		return "null"
+	}
+	if depth >= 16 || visited[a] {
 		return "[...]"
 	}
 	a.Mu.RLock()
@@ -293,15 +310,18 @@ func (a *Array) inspectDepth(depth int) string {
 	copy(elemsCopy, a.Elements)
 	a.Mu.RUnlock()
 
+	visited[a] = true
+	defer delete(visited, a)
+
 	var out bytes.Buffer
 	var elements []string
 	for _, e := range elemsCopy {
 		if e == nil {
 			elements = append(elements, "null")
 		} else if subArr, ok := e.(*Array); ok {
-			elements = append(elements, subArr.inspectDepth(depth+1))
+			elements = append(elements, subArr.inspectDepth(depth+1, visited))
 		} else if subHash, ok := e.(*Hash); ok {
-			elements = append(elements, subHash.inspectDepth(depth+1))
+			elements = append(elements, subHash.inspectDepth(depth+1, visited))
 		} else {
 			elements = append(elements, e.Inspect())
 		}
@@ -313,6 +333,11 @@ func (a *Array) inspectDepth(depth int) string {
 }
 
 // ---------------- Hash ----------------
+var (
+	strDunderKey  = (&String{Value: "__str__"}).HashKey()
+	hashDunderKey = (&String{Value: "__hash__"}).HashKey()
+)
+
 type HashPair struct {
 	Key   Object
 	Value Object
@@ -322,19 +347,26 @@ type Hash struct {
 	Mu       sync.RWMutex
 	Pairs    map[HashKey]HashPair
 	ReadOnly bool
+	Internal any
 }
 
 func (h *Hash) Type() ObjectType { return HASH_OBJ }
 func (h *Hash) Inspect() string {
-	return h.inspectDepth(0)
+	if h == nil {
+		return "null"
+	}
+	return h.inspectDepth(0, make(map[any]bool))
 }
 
-func (h *Hash) inspectDepth(depth int) string {
-	if depth >= 16 {
+func (h *Hash) inspectDepth(depth int, visited map[any]bool) string {
+	if h == nil {
+		return "null"
+	}
+	if depth >= 16 || visited[h] {
 		return "{...}"
 	}
 	h.Mu.RLock()
-	if strPair, ok := h.Pairs[(&String{Value: "__str__"}).HashKey()]; ok {
+	if strPair, ok := h.Pairs[strDunderKey]; ok {
 		if s, ok := strPair.Value.(*String); ok {
 			val := s.Value
 			h.Mu.RUnlock()
@@ -347,15 +379,18 @@ func (h *Hash) inspectDepth(depth int) string {
 	}
 	h.Mu.RUnlock()
 
+	visited[h] = true
+	defer delete(visited, h)
+
 	var out bytes.Buffer
 	var pairs []string
 	for _, pair := range pairsCopy {
 		keyStr := "null"
 		if pair.Key != nil {
 			if subArr, ok := pair.Key.(*Array); ok {
-				keyStr = subArr.inspectDepth(depth + 1)
+				keyStr = subArr.inspectDepth(depth+1, visited)
 			} else if subHash, ok := pair.Key.(*Hash); ok {
-				keyStr = subHash.inspectDepth(depth + 1)
+				keyStr = subHash.inspectDepth(depth+1, visited)
 			} else {
 				keyStr = pair.Key.Inspect()
 			}
@@ -364,9 +399,9 @@ func (h *Hash) inspectDepth(depth int) string {
 		if pair.Value == nil {
 			valStr = "null"
 		} else if subArr, ok := pair.Value.(*Array); ok {
-			valStr = subArr.inspectDepth(depth + 1)
+			valStr = subArr.inspectDepth(depth+1, visited)
 		} else if subHash, ok := pair.Value.(*Hash); ok {
-			valStr = subHash.inspectDepth(depth + 1)
+			valStr = subHash.inspectDepth(depth+1, visited)
 		} else {
 			valStr = pair.Value.Inspect()
 		}
@@ -378,17 +413,54 @@ func (h *Hash) inspectDepth(depth int) string {
 	return out.String()
 }
 
+const maxHashKeyDepth = 16
+
 func (h *Hash) HashKey() HashKey {
+	if h == nil {
+		return HashKey{Type: HASH_OBJ, Value: 0}
+	}
+	return h.hashKeyDepth(make(map[any]bool), 0)
+}
+
+func (h *Hash) hashKeyDepth(visited map[any]bool, depth int) HashKey {
+	if h == nil {
+		return HashKey{Type: HASH_OBJ, Value: 0}
+	}
+	ptrHash := func() HashKey {
+		hasher := fnv.New64a()
+		hasher.Write([]byte(fmt.Sprintf("%p", h)))
+		return HashKey{Type: h.Type(), Value: hasher.Sum64()}
+	}
+	if depth >= maxHashKeyDepth || visited[h] {
+		return ptrHash()
+	}
+
 	h.Mu.RLock()
-	defer h.Mu.RUnlock()
-	if hashPair, ok := h.Pairs[(&String{Value: "__hash__"}).HashKey()]; ok {
-		if intObj, ok := hashPair.Value.(*Integer); ok {
-			return HashKey{Type: h.Type(), Value: uint64(intObj.Value)}
+	var customHash Object
+	if hashPair, ok := h.Pairs[hashDunderKey]; ok {
+		customHash = hashPair.Value
+	}
+	h.Mu.RUnlock()
+
+	if customHash != nil && customHash != h {
+		visited[h] = true
+		defer delete(visited, h)
+		switch hv := customHash.(type) {
+		case *Integer:
+			return HashKey{Type: h.Type(), Value: uint64(hv.Value)}
+		case *String:
+			return HashKey{Type: h.Type(), Value: hv.HashKey().Value}
+		case *Boolean:
+			return HashKey{Type: h.Type(), Value: hv.HashKey().Value}
+		case *Bytes:
+			return HashKey{Type: h.Type(), Value: hv.HashKey().Value}
+		case *Tuple:
+			return HashKey{Type: h.Type(), Value: hv.hashKeyDepth(visited, depth+1).Value}
+		case *Hash:
+			return HashKey{Type: h.Type(), Value: hv.hashKeyDepth(visited, depth+1).Value}
 		}
 	}
-	hasher := fnv.New64a()
-	hasher.Write([]byte(fmt.Sprintf("%p", h)))
-	return HashKey{Type: h.Type(), Value: hasher.Sum64()}
+	return ptrHash()
 }
 
 // ---------------- Channel ----------------
@@ -507,41 +579,74 @@ func (c *Channel) Close() error {
 
 // ---------------- Mutex ----------------
 type Mutex struct {
-	mu sync.Mutex
+	initOnce sync.Once
+	ch       chan struct{}
+}
+
+func (m *Mutex) ensureInit() {
+	m.initOnce.Do(func() {
+		m.ch = make(chan struct{}, 1)
+	})
 }
 
 func (m *Mutex) Type() ObjectType { return MUTEX_OBJ }
 func (m *Mutex) Inspect() string  { return "mutex" }
 
 func (m *Mutex) Lock() {
-	m.mu.Lock()
+	m.ensureInit()
+	m.ch <- struct{}{}
 }
 
 func (m *Mutex) Unlock() {
-	m.mu.Unlock()
+	m.ensureInit()
+	select {
+	case <-m.ch:
+	default:
+	}
+}
+
+func (m *Mutex) TryUnlock() bool {
+	m.ensureInit()
+	select {
+	case <-m.ch:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *Mutex) TryLock() bool {
-	return m.mu.TryLock()
+	m.ensureInit()
+	select {
+	case m.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
 }
 
 // ---------------- WaitGroup ----------------
 type WaitGroup struct {
-	wg sync.WaitGroup
+	wg    sync.WaitGroup
+	mu    sync.Mutex
+	count int
 }
 
 func (w *WaitGroup) Type() ObjectType { return WAIT_GROUP_OBJ }
 func (w *WaitGroup) Inspect() string  { return "wait_group" }
 
 func (w *WaitGroup) Add(delta int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.count+delta < 0 {
+		return
+	}
+	w.count += delta
 	w.wg.Add(delta)
 }
 
 func (w *WaitGroup) Done() {
-	defer func() {
-		_ = recover()
-	}()
-	w.wg.Done()
+	w.Add(-1)
 }
 
 func (w *WaitGroup) Wait() {

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -42,9 +43,25 @@ func StartTermReader() {
 		buf := make([]byte, 1)
 		for {
 			n, err := os.Stdin.Read(buf)
-			if err != nil || n == 0 {
-				time.Sleep(10 * time.Millisecond)
-				continue
+			if err != nil {
+				if errors.Is(err, syscall.EINTR) {
+					continue
+				}
+				if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
+				// Stop on io.EOF or closed/unreadable stdin instead of busy-looping forever.
+				termReaderLock.Lock()
+				termReaderStarted = false
+				termReaderLock.Unlock()
+				return
+			}
+			if n == 0 {
+				termReaderLock.Lock()
+				termReaderStarted = false
+				termReaderLock.Unlock()
+				return
 			}
 			// Non-blocking send with drop-oldest strategy to prevent buffer stall
 			select {

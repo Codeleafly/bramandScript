@@ -4,21 +4,35 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"bramandscript/object"
 )
 
-// BenchmarkController is passed to the benchmark function fn(b)
-type benchmarkController struct {
-	n         int64
-	startTime time.Time
-	duration  time.Duration
-	running   bool
+type benchmarkTimerState struct {
+	mu             sync.Mutex
+	start          time.Time
+	totalDuration  time.Duration
+	hasCustomTimer bool
 }
 
-func newBenchmarkController(n int64) *object.Hash {
+func (ts *benchmarkTimerState) elapsed() (time.Duration, bool) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if !ts.hasCustomTimer {
+		return 0, false
+	}
+	d := ts.totalDuration
+	if !ts.start.IsZero() {
+		d += time.Since(ts.start)
+	}
+	return d, true
+}
+
+func newBenchmarkController(n int64) (*object.Hash, *benchmarkTimerState) {
 	h := &object.Hash{Pairs: make(map[object.HashKey]object.HashPair)}
+	ts := &benchmarkTimerState{}
 
 	setField := func(k string, v object.Object) {
 		key := &object.String{Value: k}
@@ -26,9 +40,6 @@ func newBenchmarkController(n int64) *object.Hash {
 	}
 
 	setField("n", &object.Integer{Value: n})
-
-	var start time.Time
-	var totalDuration time.Duration
 
 	setMethod := func(name string, fn func(args ...object.Object) object.Object) {
 		key := &object.String{Value: name}
@@ -39,21 +50,32 @@ func newBenchmarkController(n int64) *object.Hash {
 	}
 
 	setMethod("start_timer", func(args ...object.Object) object.Object {
-		start = time.Now()
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		ts.hasCustomTimer = true
+		if ts.start.IsZero() {
+			ts.start = time.Now()
+		}
 		return Null
 	})
 
 	setMethod("stop_timer", func(args ...object.Object) object.Object {
-		if !start.IsZero() {
-			totalDuration += time.Since(start)
-			start = time.Time{}
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		ts.hasCustomTimer = true
+		if !ts.start.IsZero() {
+			ts.totalDuration += time.Since(ts.start)
+			ts.start = time.Time{}
 		}
 		return Null
 	})
 
 	setMethod("reset_timer", func(args ...object.Object) object.Object {
-		start = time.Now()
-		totalDuration = 0
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		ts.hasCustomTimer = true
+		ts.start = time.Now()
+		ts.totalDuration = 0
 		return Null
 	})
 
@@ -61,30 +83,37 @@ func newBenchmarkController(n int64) *object.Hash {
 		return True
 	})
 
-	return h
+	return h, ts
 }
 
 // RunBenchmark executes a benchmark function and returns the results map.
 func RunBenchmark(name string, callable object.Object, targetDuration time.Duration) (map[string]interface{}, error) {
+	return runBenchmarkWithVM(GetActiveVM(), name, callable, targetDuration)
+}
+
+func runBenchmarkWithVM(vmCtx any, name string, callable object.Object, targetDuration time.Duration) (map[string]interface{}, error) {
 	if targetDuration <= 0 {
 		targetDuration = 500 * time.Millisecond
 	}
 
 	// Warmup / calibration
 	n := int64(1)
-	bController := newBenchmarkController(n)
+	bController, ts := newBenchmarkController(n)
 
 	var startMem, endMem runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&startMem)
 	startTime := time.Now()
 
-	_, err := ExecuteCallable(callable, bController)
+	_, err := vmExecuteCallable(vmCtx, callable, bController)
 	if err != nil {
 		return nil, fmt.Errorf("benchmark execution error: %w", err)
 	}
 
 	elapsed := time.Since(startTime)
+	if customDur, ok := ts.elapsed(); ok {
+		elapsed = customDur
+	}
 	if elapsed < targetDuration {
 		// Estimate required iterations to run for target duration
 		rate := float64(elapsed) / float64(n)
@@ -100,20 +129,26 @@ func RunBenchmark(name string, callable object.Object, targetDuration time.Durat
 		}
 		n = predictedN
 
-		bController = newBenchmarkController(n)
+		bController, ts = newBenchmarkController(n)
 		runtime.GC()
 		runtime.ReadMemStats(&startMem)
 		startTime = time.Now()
 
-		_, err = ExecuteCallable(callable, bController)
+		_, err = vmExecuteCallable(vmCtx, callable, bController)
 		if err != nil {
 			return nil, fmt.Errorf("benchmark execution error: %w", err)
 		}
 		elapsed = time.Since(startTime)
+		if customDur, ok := ts.elapsed(); ok {
+			elapsed = customDur
+		}
 	}
 
 	runtime.ReadMemStats(&endMem)
 
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	totalNs := elapsed.Nanoseconds()
 	if n <= 0 {
 		n = 1
@@ -158,48 +193,46 @@ func formatBenchmarkResult(res map[string]interface{}) string {
 }
 
 func init() {
-	RegisterBuiltin("bench", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			if len(args) < 2 {
-				return &object.Error{Message: "bench requires at least 2 arguments: bench(name, fn)"}
+	RegisterBuiltin("bench", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		if len(args) < 2 {
+			return &object.Error{Message: "bench requires at least 2 arguments: bench(name, fn)"}
+		}
+
+		name := args[0].Inspect()
+		if s, ok := args[0].(*object.String); ok {
+			name = s.Value
+		}
+		fn := args[1]
+
+		duration := 200 * time.Millisecond
+		if len(args) >= 3 {
+			if dInt, ok := args[2].(*object.Integer); ok && dInt.Value > 0 {
+				duration = time.Duration(dInt.Value) * time.Millisecond
 			}
+		}
 
-			name := args[0].Inspect()
-			if s, ok := args[0].(*object.String); ok {
-				name = s.Value
-			}
-			fn := args[1]
+		res, err := runBenchmarkWithVM(vmCtx, name, fn, duration)
+		if err != nil {
+			return &object.Error{Message: err.Error()}
+		}
 
-			duration := 200 * time.Millisecond
-			if len(args) >= 3 {
-				if dInt, ok := args[2].(*object.Integer); ok && dInt.Value > 0 {
-					duration = time.Duration(dInt.Value) * time.Millisecond
-				}
-			}
+		formatted := formatBenchmarkResult(res)
+		fmt.Println(formatted)
 
-			res, err := RunBenchmark(name, fn, duration)
-			if err != nil {
-				return &object.Error{Message: err.Error()}
-			}
+		h := &object.Hash{Pairs: make(map[object.HashKey]object.HashPair)}
+		setPair := func(k string, v object.Object) {
+			key := &object.String{Value: k}
+			h.Pairs[key.HashKey()] = object.HashPair{Key: key, Value: v}
+		}
+		setPair("name", &object.String{Value: name})
+		setPair("n", &object.Integer{Value: res["n"].(int64)})
+		setPair("ns_per_op", &object.Integer{Value: res["ns_per_op"].(int64)})
+		setPair("duration_ms", &object.Float{Value: res["duration_ms"].(float64)})
+		setPair("ops_per_sec", &object.Float{Value: res["ops_per_sec"].(float64)})
+		setPair("bytes_per_op", &object.Integer{Value: res["bytes_per_op"].(int64)})
+		setPair("allocs_per_op", &object.Integer{Value: res["allocs_per_op"].(int64)})
+		setPair("formatted", &object.String{Value: strings.TrimSpace(formatted)})
 
-			formatted := formatBenchmarkResult(res)
-			fmt.Println(formatted)
-
-			h := &object.Hash{Pairs: make(map[object.HashKey]object.HashPair)}
-			setPair := func(k string, v object.Object) {
-				key := &object.String{Value: k}
-				h.Pairs[key.HashKey()] = object.HashPair{Key: key, Value: v}
-			}
-			setPair("name", &object.String{Value: name})
-			setPair("n", &object.Integer{Value: res["n"].(int64)})
-			setPair("ns_per_op", &object.Integer{Value: res["ns_per_op"].(int64)})
-			setPair("duration_ms", &object.Float{Value: res["duration_ms"].(float64)})
-			setPair("ops_per_sec", &object.Float{Value: res["ops_per_sec"].(float64)})
-			setPair("bytes_per_op", &object.Integer{Value: res["bytes_per_op"].(int64)})
-			setPair("allocs_per_op", &object.Integer{Value: res["allocs_per_op"].(int64)})
-			setPair("formatted", &object.String{Value: strings.TrimSpace(formatted)})
-
-			return h
-		},
-	})
+		return h
+	}))
 }

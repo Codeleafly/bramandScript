@@ -39,20 +39,30 @@ type NetConn interface {
 
 type TcpServer struct {
 	Listener net.Listener
+	mu       sync.Mutex
 }
 
 func (s *TcpServer) Type() ObjectType { return TCP_SERVER_OBJ }
 func (s *TcpServer) Inspect() string  { return fmt.Sprintf("tcp_server(%s)", s.Addr()) }
 
 func (s *TcpServer) Addr() string {
-	if s.Listener != nil {
-		return s.Listener.Addr().String()
+	s.mu.Lock()
+	l := s.Listener
+	s.mu.Unlock()
+	if l != nil {
+		return l.Addr().String()
 	}
 	return ""
 }
 
 func (s *TcpServer) Accept() (*TcpConn, error) {
-	conn, err := s.Listener.Accept()
+	s.mu.Lock()
+	l := s.Listener
+	s.mu.Unlock()
+	if l == nil {
+		return nil, fmt.Errorf("server is closed")
+	}
+	conn, err := l.Accept()
 	if err != nil {
 		return nil, err
 	}
@@ -63,8 +73,12 @@ func (s *TcpServer) Accept() (*TcpConn, error) {
 }
 
 func (s *TcpServer) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.Listener != nil {
-		return s.Listener.Close()
+		err := s.Listener.Close()
+		s.Listener = nil
+		return err
 	}
 	return nil
 }
@@ -73,54 +87,72 @@ type TcpConn struct {
 	Conn    net.Conn
 	Reader  *bufio.Reader
 	Timeout time.Duration
+	closed  bool
 	mu      sync.Mutex
+	readMu  sync.Mutex
+	writeMu sync.Mutex
 }
 
 func (c *TcpConn) Type() ObjectType { return TCP_CONN_OBJ }
 func (c *TcpConn) Inspect() string {
-	if c.Conn != nil {
-		return fmt.Sprintf("tcp_conn(%s -> %s)", c.LocalAddr(), c.RemoteAddr())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && c.Conn != nil {
+		return fmt.Sprintf("tcp_conn(%s -> %s)", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String())
 	}
 	return "tcp_conn(closed)"
 }
 
 func (c *TcpConn) LocalAddr() string {
-	if c.Conn != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && c.Conn != nil {
 		return c.Conn.LocalAddr().String()
 	}
 	return ""
 }
 
 func (c *TcpConn) RemoteAddr() string {
-	if c.Conn != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && c.Conn != nil {
 		return c.Conn.RemoteAddr().String()
 	}
 	return ""
 }
 
 func (c *TcpConn) Write(data []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.Conn == nil {
+	if c.closed || c.Conn == nil {
+		c.mu.Unlock()
 		return 0, fmt.Errorf("connection is closed")
 	}
-	if c.Timeout > 0 {
-		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.Timeout))
+	conn := c.Conn
+	timeout := c.Timeout
+	c.mu.Unlock()
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
-	return c.Conn.Write(data)
+	return conn.Write(data)
 }
 
 func (c *TcpConn) Read(maxBytes int) ([]byte, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	c.mu.Lock()
-	if c.Conn == nil {
+	if c.closed || c.Conn == nil || c.Reader == nil {
 		c.mu.Unlock()
 		return nil, fmt.Errorf("connection is closed")
 	}
-	if c.Timeout > 0 {
-		_ = c.Conn.SetReadDeadline(time.Now().Add(c.Timeout))
-	}
+	conn := c.Conn
 	r := c.Reader
+	timeout := c.Timeout
 	c.mu.Unlock()
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
 
 	if maxBytes <= 0 {
 		maxBytes = 4096
@@ -133,19 +165,26 @@ func (c *TcpConn) Read(maxBytes int) ([]byte, error) {
 	return buf[:n], nil
 }
 
-const maxWsFramePayload int64 = 64 * 1024 * 1024
+const (
+	maxWsFramePayload   int64 = 64 * 1024 * 1024
+	maxWsHandshakeBytes int   = 64 * 1024
+)
 
 func (c *TcpConn) ReadLine() (string, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	c.mu.Lock()
-	if c.Conn == nil {
+	if c.closed || c.Conn == nil || c.Reader == nil {
 		c.mu.Unlock()
 		return "", fmt.Errorf("connection is closed")
 	}
-	if c.Timeout > 0 {
-		_ = c.Conn.SetReadDeadline(time.Now().Add(c.Timeout))
-	}
+	conn := c.Conn
 	r := c.Reader
+	timeout := c.Timeout
 	c.mu.Unlock()
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
 
 	line, err := r.ReadString('\n')
 	if err != nil {
@@ -165,12 +204,12 @@ func (c *TcpConn) SetTimeout(ms int64) {
 	defer c.mu.Unlock()
 	if ms > 0 {
 		c.Timeout = time.Duration(ms) * time.Millisecond
-		if c.Conn != nil {
+		if !c.closed && c.Conn != nil {
 			_ = c.Conn.SetDeadline(time.Now().Add(c.Timeout))
 		}
 	} else {
 		c.Timeout = 0
-		if c.Conn != nil {
+		if !c.closed && c.Conn != nil {
 			_ = c.Conn.SetDeadline(time.Time{})
 		}
 	}
@@ -179,11 +218,13 @@ func (c *TcpConn) SetTimeout(ms int64) {
 func (c *TcpConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.Conn != nil {
+	if !c.closed && c.Conn != nil {
+		c.closed = true
 		err := c.Conn.Close()
 		c.Conn = nil
 		return err
 	}
+	c.closed = true
 	return nil
 }
 
@@ -196,14 +237,17 @@ type TlsConn struct {
 	Reader   *bufio.Reader
 	Timeout  time.Duration
 	HostName string
+	closed   bool
 	mu       sync.Mutex
+	readMu   sync.Mutex
+	writeMu  sync.Mutex
 }
 
 func (t *TlsConn) Type() ObjectType { return TLS_CONN_OBJ }
 func (t *TlsConn) Inspect() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.Conn != nil {
+	if !t.closed && t.Conn != nil {
 		return fmt.Sprintf("tls_conn(%s -> %s)", t.localAddrLocked(), t.remoteAddrLocked())
 	}
 	return "tls_conn(closed)"
@@ -216,7 +260,7 @@ func (t *TlsConn) LocalAddr() string {
 }
 
 func (t *TlsConn) localAddrLocked() string {
-	if t.Conn != nil {
+	if !t.closed && t.Conn != nil {
 		return t.Conn.LocalAddr().String()
 	}
 	return ""
@@ -229,35 +273,44 @@ func (t *TlsConn) RemoteAddr() string {
 }
 
 func (t *TlsConn) remoteAddrLocked() string {
-	if t.Conn != nil {
+	if !t.closed && t.Conn != nil {
 		return t.Conn.RemoteAddr().String()
 	}
 	return ""
 }
 
 func (t *TlsConn) Write(data []byte) (int, error) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.Conn == nil {
+	if t.closed || t.Conn == nil {
+		t.mu.Unlock()
 		return 0, fmt.Errorf("connection is closed")
 	}
-	if t.Timeout > 0 {
-		_ = t.Conn.SetWriteDeadline(time.Now().Add(t.Timeout))
+	conn := t.Conn
+	timeout := t.Timeout
+	t.mu.Unlock()
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
-	return t.Conn.Write(data)
+	return conn.Write(data)
 }
 
 func (t *TlsConn) Read(maxBytes int) ([]byte, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
 	t.mu.Lock()
-	if t.Conn == nil {
+	if t.closed || t.Conn == nil || t.Reader == nil {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("connection is closed")
 	}
-	if t.Timeout > 0 {
-		_ = t.Conn.SetReadDeadline(time.Now().Add(t.Timeout))
-	}
+	conn := t.Conn
 	r := t.Reader
+	timeout := t.Timeout
 	t.mu.Unlock()
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
 
 	if maxBytes <= 0 {
 		maxBytes = 4096
@@ -271,16 +324,20 @@ func (t *TlsConn) Read(maxBytes int) ([]byte, error) {
 }
 
 func (t *TlsConn) ReadLine() (string, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
 	t.mu.Lock()
-	if t.Conn == nil {
+	if t.closed || t.Conn == nil || t.Reader == nil {
 		t.mu.Unlock()
 		return "", fmt.Errorf("connection is closed")
 	}
-	if t.Timeout > 0 {
-		_ = t.Conn.SetReadDeadline(time.Now().Add(t.Timeout))
-	}
+	conn := t.Conn
 	r := t.Reader
+	timeout := t.Timeout
 	t.mu.Unlock()
+	if timeout > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	}
 
 	line, err := r.ReadString('\n')
 	if err != nil {
@@ -300,12 +357,12 @@ func (t *TlsConn) SetTimeout(ms int64) {
 	defer t.mu.Unlock()
 	if ms > 0 {
 		t.Timeout = time.Duration(ms) * time.Millisecond
-		if t.Conn != nil {
+		if !t.closed && t.Conn != nil {
 			_ = t.Conn.SetDeadline(time.Now().Add(t.Timeout))
 		}
 	} else {
 		t.Timeout = 0
-		if t.Conn != nil {
+		if !t.closed && t.Conn != nil {
 			_ = t.Conn.SetDeadline(time.Time{})
 		}
 	}
@@ -314,11 +371,13 @@ func (t *TlsConn) SetTimeout(ms int64) {
 func (t *TlsConn) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.Conn != nil {
+	if !t.closed && t.Conn != nil {
+		t.closed = true
 		err := t.Conn.Close()
 		t.Conn = nil
 		return err
 	}
+	t.closed = true
 	return nil
 }
 
@@ -329,13 +388,21 @@ func (t *TlsConn) Close() error {
 type UdpSocket struct {
 	PacketConn net.PacketConn
 	Conn       net.Conn
+	closed     bool
 	mu         sync.Mutex
+	readMu     sync.Mutex
+	writeMu    sync.Mutex
 }
 
 func (u *UdpSocket) Type() ObjectType { return UDP_SOCKET_OBJ }
 func (u *UdpSocket) Inspect() string  { return fmt.Sprintf("udp_socket(%s)", u.LocalAddr()) }
 
 func (u *UdpSocket) LocalAddr() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return ""
+	}
 	if u.PacketConn != nil {
 		return u.PacketConn.LocalAddr().String()
 	}
@@ -346,27 +413,37 @@ func (u *UdpSocket) LocalAddr() string {
 }
 
 func (u *UdpSocket) SendTo(data []byte, addrStr string) (int, error) {
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.PacketConn == nil {
+	pc := u.PacketConn
+	closed := u.closed
+	u.mu.Unlock()
+	if closed || pc == nil {
 		return 0, fmt.Errorf("socket is not listening")
 	}
 	dstAddr, err := net.ResolveUDPAddr("udp", addrStr)
 	if err != nil {
 		return 0, err
 	}
-	return u.PacketConn.WriteTo(data, dstAddr)
+	return pc.WriteTo(data, dstAddr)
 }
 
 func (u *UdpSocket) RecvFrom(maxBytes int) ([]byte, string, error) {
-	if u.PacketConn == nil {
+	u.readMu.Lock()
+	defer u.readMu.Unlock()
+	u.mu.Lock()
+	pc := u.PacketConn
+	closed := u.closed
+	u.mu.Unlock()
+	if closed || pc == nil {
 		return nil, "", fmt.Errorf("socket is not listening")
 	}
 	if maxBytes <= 0 {
 		maxBytes = 4096
 	}
 	buf := make([]byte, maxBytes)
-	n, addr, err := u.PacketConn.ReadFrom(buf)
+	n, addr, err := pc.ReadFrom(buf)
 	if err != nil {
 		return nil, "", err
 	}
@@ -374,28 +451,42 @@ func (u *UdpSocket) RecvFrom(maxBytes int) ([]byte, string, error) {
 }
 
 func (u *UdpSocket) Write(data []byte) (int, error) {
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.Conn == nil {
+	conn := u.Conn
+	closed := u.closed
+	u.mu.Unlock()
+	if closed || conn == nil {
 		return 0, fmt.Errorf("socket is not connected")
 	}
-	return u.Conn.Write(data)
+	return conn.Write(data)
 }
 
 func (u *UdpSocket) Read(maxBytes int) ([]byte, error) {
+	u.readMu.Lock()
+	defer u.readMu.Unlock()
+	u.mu.Lock()
+	conn := u.Conn
+	pc := u.PacketConn
+	closed := u.closed
+	u.mu.Unlock()
+	if closed {
+		return nil, fmt.Errorf("socket is closed")
+	}
 	if maxBytes <= 0 {
 		maxBytes = 4096
 	}
 	buf := make([]byte, maxBytes)
-	if u.Conn != nil {
-		n, err := u.Conn.Read(buf)
+	if conn != nil {
+		n, err := conn.Read(buf)
 		if err != nil {
 			return nil, err
 		}
 		return buf[:n], nil
 	}
-	if u.PacketConn != nil {
-		n, _, err := u.PacketConn.ReadFrom(buf)
+	if pc != nil {
+		n, _, err := pc.ReadFrom(buf)
 		if err != nil {
 			return nil, err
 		}
@@ -407,6 +498,9 @@ func (u *UdpSocket) Read(maxBytes int) ([]byte, error) {
 func (u *UdpSocket) SetTimeout(ms int64) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.closed {
+		return
+	}
 	var d time.Time
 	if ms > 0 {
 		d = time.Now().Add(time.Duration(ms) * time.Millisecond)
@@ -422,6 +516,7 @@ func (u *UdpSocket) SetTimeout(ms int64) {
 func (u *UdpSocket) Close() error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.closed = true
 	var err error
 	if u.PacketConn != nil {
 		err = u.PacketConn.Close()
@@ -455,11 +550,15 @@ type WsConn struct {
 	IsServer bool
 	Closed   bool
 	mu       sync.Mutex
+	readMu   sync.Mutex
+	writeMu  sync.Mutex
 }
 
 func (w *WsConn) Type() ObjectType { return WS_CONN_OBJ }
 func (w *WsConn) Inspect() string {
-	if w.IsOpen() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.Closed && w.Conn != nil {
 		return fmt.Sprintf("ws_conn(%s)", w.Conn.RemoteAddr())
 	}
 	return "ws_conn(closed)"
@@ -480,17 +579,22 @@ func (w *WsConn) SendBinary(data []byte) error {
 }
 
 func (w *WsConn) sendFrame(opcode byte, payload []byte) error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.Closed || w.Conn == nil {
+		w.mu.Unlock()
 		return fmt.Errorf("websocket connection is closed")
 	}
+	conn := w.Conn
+	isServer := w.IsServer
+	w.mu.Unlock()
 
 	var header bytes.Buffer
 	// Byte 0: FIN (0x80) | Opcode
 	header.WriteByte(0x80 | opcode)
 
-	mask := !w.IsServer // Client MUST mask frames (RFC 6455)
+	mask := !isServer // Client MUST mask frames (RFC 6455)
 	var maskBit byte
 	if mask {
 		maskBit = 0x80
@@ -525,14 +629,20 @@ func (w *WsConn) sendFrame(opcode byte, payload []byte) error {
 		header.Write(payload)
 	}
 
-	_, err := w.Conn.Write(header.Bytes())
+	_, err := conn.Write(header.Bytes())
 	return err
 }
 
 func (w *WsConn) Recv() (string, error) {
+	w.readMu.Lock()
+	defer w.readMu.Unlock()
+
+	var fragBuf bytes.Buffer
+	inFragment := false
+
 	for {
 		w.mu.Lock()
-		if w.Closed || w.Conn == nil {
+		if w.Closed || w.Conn == nil || w.Reader == nil {
 			w.mu.Unlock()
 			return "", io.EOF
 		}
@@ -544,6 +654,7 @@ func (w *WsConn) Recv() (string, error) {
 		if err != nil {
 			return "", err
 		}
+		fin := (b0 & 0x80) != 0
 		opcode := b0 & 0x0F
 
 		// Read byte 1
@@ -568,7 +679,7 @@ func (w *WsConn) Recv() (string, error) {
 			if err := binary.Read(reader, binary.BigEndian, &l); err != nil {
 				return "", err
 			}
-			if l > uint64(maxWsFramePayload) {
+			if (l>>63) != 0 || l > uint64(maxWsFramePayload) {
 				return "", fmt.Errorf("websocket frame payload size %d exceeds maximum %d bytes", l, maxWsFramePayload)
 			}
 			payloadLen = int64(l)
@@ -597,8 +708,27 @@ func (w *WsConn) Recv() (string, error) {
 		}
 
 		switch opcode {
+		case 0x0: // Continuation frame
+			if !inFragment {
+				return "", fmt.Errorf("unexpected websocket continuation frame")
+			}
+			if int64(fragBuf.Len())+payloadLen > maxWsFramePayload {
+				return "", fmt.Errorf("websocket fragmented message exceeds maximum %d bytes", maxWsFramePayload)
+			}
+			fragBuf.Write(payload)
+			if fin {
+				return fragBuf.String(), nil
+			}
 		case 0x1, 0x2: // Text or Binary
-			return string(payload), nil
+			if inFragment {
+				return "", fmt.Errorf("unexpected websocket data frame while fragmented message in progress")
+			}
+			if fin {
+				return string(payload), nil
+			}
+			fragBuf.Reset()
+			fragBuf.Write(payload)
+			inFragment = true
 		case 0x8: // Close frame
 			_ = w.sendFrame(0x8, payload)
 			_ = w.Close()
@@ -607,6 +737,8 @@ func (w *WsConn) Recv() (string, error) {
 			_ = w.sendFrame(0xA, payload)
 		case 0xA: // Pong frame -> ignore and continue
 			continue
+		default:
+			return "", fmt.Errorf("unsupported websocket opcode: 0x%x", opcode)
 		}
 	}
 }
@@ -616,8 +748,11 @@ func (w *WsConn) Close() error {
 	defer w.mu.Unlock()
 	if !w.Closed && w.Conn != nil {
 		w.Closed = true
-		return w.Conn.Close()
+		err := w.Conn.Close()
+		w.Conn = nil
+		return err
 	}
+	w.Closed = true
 	return nil
 }
 
@@ -628,26 +763,46 @@ func (w *WsConn) Close() error {
 type WsServer struct {
 	Listener net.Listener
 	Path     string
+	mu       sync.Mutex
 }
 
 func (s *WsServer) Type() ObjectType { return WS_SERVER_OBJ }
 func (s *WsServer) Inspect() string  { return fmt.Sprintf("ws_server(%s%s)", s.Addr(), s.Path) }
 
 func (s *WsServer) Addr() string {
-	if s.Listener != nil {
-		return s.Listener.Addr().String()
+	s.mu.Lock()
+	l := s.Listener
+	s.mu.Unlock()
+	if l != nil {
+		return l.Addr().String()
 	}
 	return ""
 }
 
+func readHandshakeLineLimited(r *bufio.Reader, totalBytes *int) (string, error) {
+	line, err := r.ReadString('\n')
+	*totalBytes += len(line)
+	if *totalBytes > maxWsHandshakeBytes {
+		return "", fmt.Errorf("websocket handshake headers exceed %d bytes limit", maxWsHandshakeBytes)
+	}
+	return line, err
+}
+
 func (s *WsServer) Accept() (*WsConn, error) {
-	conn, err := s.Listener.Accept()
+	s.mu.Lock()
+	l := s.Listener
+	s.mu.Unlock()
+	if l == nil {
+		return nil, fmt.Errorf("websocket server is closed")
+	}
+	conn, err := l.Accept()
 	if err != nil {
 		return nil, err
 	}
 
 	reader := bufio.NewReader(conn)
-	reqLine, err := reader.ReadString('\n')
+	totalBytes := 0
+	reqLine, err := readHandshakeLineLimited(reader, &totalBytes)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -655,7 +810,7 @@ func (s *WsServer) Accept() (*WsConn, error) {
 
 	headers := make(map[string]string)
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := readHandshakeLineLimited(reader, &totalBytes)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -695,8 +850,12 @@ func (s *WsServer) Accept() (*WsConn, error) {
 }
 
 func (s *WsServer) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.Listener != nil {
-		return s.Listener.Close()
+		err := s.Listener.Close()
+		s.Listener = nil
+		return err
 	}
 	return nil
 }
@@ -707,21 +866,25 @@ func WsConnect(rawURL string) (*WsConn, error) {
 		return nil, err
 	}
 
-	host := u.Host
-	if !strings.Contains(host, ":") {
+	hostname := u.Hostname()
+	if hostname == "" {
+		return nil, fmt.Errorf("websocket URL missing host: %s", rawURL)
+	}
+	port := u.Port()
+	if port == "" {
 		if u.Scheme == "wss" {
-			host += ":443"
+			port = "443"
 		} else {
-			host += ":80"
+			port = "80"
 		}
 	}
+	dialAddr := net.JoinHostPort(hostname, port)
 
 	var conn net.Conn
 	if u.Scheme == "wss" {
-		serverName := strings.Split(host, ":")[0]
-		conn, err = tls.Dial("tcp", host, &tls.Config{ServerName: serverName})
+		conn, err = tls.Dial("tcp", dialAddr, &tls.Config{ServerName: hostname})
 	} else {
-		conn, err = net.Dial("tcp", host)
+		conn, err = net.Dial("tcp", dialAddr)
 	}
 	if err != nil {
 		return nil, err
@@ -736,12 +899,16 @@ func WsConnect(rawURL string) (*WsConn, error) {
 	_, _ = crand.Read(keyBytes[:])
 	key := base64.StdEncoding.EncodeToString(keyBytes[:])
 
+	hostHeader := u.Host
+	if hostHeader == "" {
+		hostHeader = dialAddr
+	}
 	req := fmt.Sprintf("GET %s HTTP/1.1\r\n"+
 		"Host: %s\r\n"+
 		"Upgrade: websocket\r\n"+
 		"Connection: Upgrade\r\n"+
 		"Sec-WebSocket-Key: %s\r\n"+
-		"Sec-WebSocket-Version: 13\r\n\r\n", path, u.Host, key)
+		"Sec-WebSocket-Version: 13\r\n\r\n", path, hostHeader, key)
 
 	if _, err := conn.Write([]byte(req)); err != nil {
 		_ = conn.Close()
@@ -749,25 +916,38 @@ func WsConnect(rawURL string) (*WsConn, error) {
 	}
 
 	reader := bufio.NewReader(conn)
-	statusLine, err := reader.ReadString('\n')
+	totalBytes := 0
+	statusLine, err := readHandshakeLineLimited(reader, &totalBytes)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	if !strings.Contains(statusLine, "101") {
 		_ = conn.Close()
-		return nil, fmt.Errorf("websocket handshake failed: %s", statusLine)
+		return nil, fmt.Errorf("websocket handshake failed: %s", strings.TrimSpace(statusLine))
 	}
 
+	headers := make(map[string]string)
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := readHandshakeLineLimited(reader, &totalBytes)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
-		if strings.TrimRight(line, "\r\n") == "" {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
 			break
 		}
+		parts := strings.SplitN(trimmed, ":", 2)
+		if len(parts) == 2 {
+			headers[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
+		}
+	}
+
+	expectedAccept := computeWebSocketAccept(key)
+	if headers["sec-websocket-accept"] != expectedAccept {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket handshake failed: invalid Sec-WebSocket-Accept header")
 	}
 
 	return &WsConn{

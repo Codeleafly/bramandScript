@@ -19,7 +19,7 @@ import (
 	"strings"
 )
 
-const VERSION = "0.1.2"
+const VERSION = "1.1.2"
 const DIVIDER = "__________________________________________________________________"
 const StandaloneSignature = "BMD_STANDALONE_1"
 const StandaloneFooterLen = 24
@@ -233,7 +233,8 @@ func checkEmbeddedStandalone() bool {
 	}
 
 	payloadLen := binary.BigEndian.Uint64(footer[0:8])
-	if payloadLen == 0 || int64(payloadLen) > fi.Size()-StandaloneFooterLen {
+	maxPayload := uint64(fi.Size() - StandaloneFooterLen)
+	if payloadLen == 0 || payloadLen > maxPayload {
 		return false
 	}
 
@@ -320,6 +321,7 @@ func handleBuildCommand(args []string) {
 		comp = compiler.New()
 	}
 	comp.SetBaseDir(filepath.Dir(inputFile))
+	comp.SetCurrentFile(inputFile, source)
 	if err := comp.Compile(prog); err != nil {
 		fmt.Fprintf(os.Stderr, "[ERROR] Compile error in '%s': %s\n", inputFile, err)
 		safeExit(1)
@@ -340,19 +342,29 @@ func handleBuildCommand(args []string) {
 		tail := exeBytes[len(exeBytes)-StandaloneFooterLen:]
 		if string(tail[8:24]) == StandaloneSignature {
 			oldPayloadLen := binary.BigEndian.Uint64(tail[0:8])
-			baseLen := len(exeBytes) - StandaloneFooterLen - int(oldPayloadLen)
-			if baseLen > 0 {
-				exeBytes = exeBytes[:baseLen]
+			maxOldPayload := uint64(len(exeBytes) - StandaloneFooterLen)
+			if oldPayloadLen > 0 && oldPayloadLen <= maxOldPayload {
+				baseLen := len(exeBytes) - StandaloneFooterLen - int(oldPayloadLen)
+				if baseLen > 0 {
+					exeBytes = exeBytes[:baseLen]
+				}
 			}
 		}
 	}
 
-	bundle, bundleBytes, err := pkg.BuildBundle(
+	importedPaths, importedSources, importedManifests := collectBundleDependencies(
 		inputFile,
-		source,
 		comp.ImportedModulePaths(),
 		comp.ImportedModuleSources(),
 		comp.ImportedModuleManifests(),
+	)
+
+	bundle, bundleBytes, err := pkg.BuildBundle(
+		inputFile,
+		source,
+		importedPaths,
+		importedSources,
+		importedManifests,
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ERROR] Failed to construct standalone bundle: %s\n", err)
@@ -366,14 +378,15 @@ func handleBuildCommand(args []string) {
 		fmt.Fprintf(os.Stderr, "[ERROR] Could not create output file '%s': %s\n", outputFile, err)
 		safeExit(1)
 	}
-	defer outF.Close()
 
 	if _, err := outF.Write(exeBytes); err != nil {
+		_ = outF.Close()
 		fmt.Fprintf(os.Stderr, "[ERROR] Failed writing binary header: %s\n", err)
 		safeExit(1)
 	}
 
 	if _, err := outF.Write(payload); err != nil {
+		_ = outF.Close()
 		fmt.Fprintf(os.Stderr, "[ERROR] Failed writing bundle payload: %s\n", err)
 		safeExit(1)
 	}
@@ -383,7 +396,13 @@ func handleBuildCommand(args []string) {
 	copy(footer[8:24], []byte(StandaloneSignature))
 
 	if _, err := outF.Write(footer); err != nil {
+		_ = outF.Close()
 		fmt.Fprintf(os.Stderr, "[ERROR] Failed writing binary footer: %s\n", err)
+		safeExit(1)
+	}
+
+	if err := outF.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "[ERROR] Failed finalizing output binary '%s': %s\n", outputFile, err)
 		safeExit(1)
 	}
 
@@ -412,6 +431,107 @@ func handleBuildCommand(args []string) {
 	fmt.Printf("Total Binary: %.2f MB\n", float64(totalSize)/(1024*1024))
 	fmt.Println("──────────────────────────────────────────────────")
 	fmt.Printf("%s[OK] Standalone executable created successfully: %s%s\n\n", diagnostics.ColorGreen, outputFile, diagnostics.ColorReset)
+}
+
+func collectBundleDependencies(
+	inputFile string,
+	compPaths map[string]string,
+	compSources map[string][]byte,
+	compManifests map[string]*pkg.Manifest,
+) (map[string]string, map[string][]byte, map[string]*pkg.Manifest) {
+	outPaths := make(map[string]string, len(compPaths))
+	for k, v := range compPaths {
+		outPaths[k] = v
+	}
+	outSources := make(map[string][]byte, len(compSources))
+	for k, v := range compSources {
+		outSources[k] = v
+	}
+	outManifests := make(map[string]*pkg.Manifest, len(compManifests))
+	for k, v := range compManifests {
+		outManifests[k] = v
+	}
+
+	absInput := inputFile
+	if abs, err := filepath.Abs(inputFile); err == nil {
+		absInput = abs
+	}
+
+	rootManifest, rootDir := pkg.FindPackageManifest(absInput)
+	if rootManifest == nil || len(rootManifest.Dependencies) == 0 {
+		return outPaths, outSources, outManifests
+	}
+
+	type depJob struct {
+		name    string
+		ver     string
+		fromDir string
+	}
+	var queue []depJob
+	for depName, depVer := range rootManifest.Dependencies {
+		queue = append(queue, depJob{name: depName, ver: depVer, fromDir: rootDir})
+	}
+	visited := make(map[string]bool)
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		visitKey := cur.name + "@" + cur.ver
+		if visited[visitKey] {
+			continue
+		}
+		visited[visitKey] = true
+
+		var entrypoint string
+		if strings.HasPrefix(cur.name, "./") || strings.HasPrefix(cur.name, "../") {
+			if cur.fromDir != "" {
+				cand := filepath.Clean(filepath.Join(cur.fromDir, cur.name))
+				if ep, err := pkg.ResolvePackageEntrypoint(cand); err == nil {
+					entrypoint = ep
+				} else if fi, statErr := os.Stat(cand); statErr == nil && !fi.IsDir() {
+					entrypoint = cand
+				} else if fi, statErr := os.Stat(cand + ".bmd"); statErr == nil && !fi.IsDir() {
+					entrypoint = cand + ".bmd"
+				}
+			}
+		} else {
+			queries := []string{cur.name + "@" + cur.ver, cur.name + "/" + cur.ver, cur.name}
+			for _, q := range queries {
+				if ep, err := pkg.ResolveRegistryPackage(q); err == nil && ep != "" {
+					entrypoint = ep
+					break
+				}
+			}
+		}
+
+		if entrypoint == "" {
+			continue
+		}
+		data, err := os.ReadFile(entrypoint)
+		if err != nil {
+			continue
+		}
+
+		if _, exists := outPaths[cur.name]; !exists {
+			outPaths[cur.name] = entrypoint
+		}
+		if _, exists := outSources[entrypoint]; !exists {
+			outSources[entrypoint] = data
+		}
+
+		depManifest, depDir := pkg.FindPackageManifest(entrypoint)
+		if depManifest != nil {
+			if _, exists := outManifests[entrypoint]; !exists {
+				outManifests[entrypoint] = depManifest
+			}
+			for subName, subVer := range depManifest.Dependencies {
+				queue = append(queue, depJob{name: subName, ver: subVer, fromDir: depDir})
+			}
+		}
+	}
+
+	return outPaths, outSources, outManifests
 }
 
 func executeFile(filename string) {
@@ -917,9 +1037,19 @@ func handlePkgCommand(args []string) {
 			safeExit(1)
 		}
 		pkgName := args[1]
-		libsDir := pkg.GetRegistryDir()
+		libsDir := filepath.Clean(pkg.GetRegistryDir())
+		if pkgName == "" || pkgName == "." || pkgName == ".." || filepath.IsAbs(pkgName) || strings.Contains(pkgName, "..") || strings.ContainsRune(pkgName, 0) {
+			fmt.Fprintf(os.Stderr, "[ERROR] Invalid package name '%s'\n", pkgName)
+			safeExit(1)
+		}
 		targetDir := filepath.Join(libsDir, pkgName)
 		targetFile := filepath.Join(libsDir, pkgName+".bmd")
+		relDir, errDir := filepath.Rel(libsDir, targetDir)
+		relFile, errFile := filepath.Rel(libsDir, targetFile)
+		if errDir != nil || errFile != nil || relDir == "." || relDir == ".." || strings.HasPrefix(relDir, "..") || strings.HasPrefix(relFile, "..") {
+			fmt.Fprintf(os.Stderr, "[ERROR] Invalid package path '%s'\n", pkgName)
+			safeExit(1)
+		}
 
 		removed := false
 		if _, err := os.Stat(targetDir); err == nil {

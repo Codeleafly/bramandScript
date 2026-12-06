@@ -88,6 +88,15 @@ type Parser struct {
 	infixParseFns  map[token.TokenType]infixParseFn
 
 	destructCounter int
+	ternaryDepth    int
+}
+
+func (p *Parser) enterBracketScope() func() {
+	saved := p.ternaryDepth
+	p.ternaryDepth = 0
+	return func() {
+		p.ternaryDepth = saved
+	}
 }
 
 func New(l *lexer.Lexer) *Parser {
@@ -244,6 +253,9 @@ func (p *Parser) parseMatchExpression() ast.Expression {
 
 	p.nextToken()
 	expression.Subject = p.parseExpression(LOWEST)
+	if expression.Subject == nil {
+		return nil
+	}
 
 	if !p.expectPeek(token.LBRACE) {
 		return nil
@@ -279,6 +291,9 @@ func (p *Parser) parseMatchExpression() ast.Expression {
 		}
 
 		val := p.parseExpression(LOWEST)
+		if val == nil {
+			return nil
+		}
 		clause.Values = append(clause.Values, val)
 
 		for p.peekTokenIs(token.COMMA) {
@@ -289,13 +304,20 @@ func (p *Parser) parseMatchExpression() ast.Expression {
 				break
 			}
 			p.nextToken()
-			clause.Values = append(clause.Values, p.parseExpression(LOWEST))
+			nextVal := p.parseExpression(LOWEST)
+			if nextVal == nil {
+				return nil
+			}
+			clause.Values = append(clause.Values, nextVal)
 		}
 
 		if p.peekTokenIs(token.IF) {
 			p.nextToken() // curToken is now 'if'
 			p.nextToken() // move to guard expression
 			clause.Guard = p.parseExpression(LOWEST)
+			if clause.Guard == nil {
+				return nil
+			}
 		}
 
 		if !p.expectPeek(token.ARROW) {
@@ -323,24 +345,37 @@ func (p *Parser) parseSpawnExpression() ast.Expression {
 	expr := &ast.SpawnExpression{Token: p.curToken}
 	p.nextToken()
 	expr.Call = p.parseExpression(PREFIX)
+	if expr.Call == nil {
+		return nil
+	}
 	return expr
 }
 
 func (p *Parser) parseActorExpression() ast.Expression {
 	expr := &ast.ActorExpression{Token: p.curToken}
 	if p.peekTokenIs(token.LPAREN) {
+		defer p.enterBracketScope()()
 		p.nextToken() // curToken is now LPAREN
 		p.nextToken() // curToken is start of handler
 		expr.Handler = p.parseExpression(LOWEST)
+		if expr.Handler == nil {
+			return nil
+		}
 		if p.peekTokenIs(token.COMMA) {
 			p.nextToken() // curToken is COMMA
 			p.nextToken() // curToken is start of initial state
 			expr.InitialState = p.parseExpression(LOWEST)
+			if expr.InitialState == nil {
+				return nil
+			}
 		}
 		if p.peekTokenIs(token.COMMA) {
 			p.nextToken() // curToken is COMMA
 			p.nextToken() // curToken is start of name
 			expr.Name = p.parseExpression(LOWEST)
+			if expr.Name == nil {
+				return nil
+			}
 		}
 		if !p.expectPeek(token.RPAREN) {
 			return nil
@@ -349,6 +384,9 @@ func (p *Parser) parseActorExpression() ast.Expression {
 	}
 	p.nextToken()
 	expr.Handler = p.parseExpression(PREFIX)
+	if expr.Handler == nil {
+		return nil
+	}
 	return expr
 }
 
@@ -359,6 +397,9 @@ func (p *Parser) parseExpression(precedence int) ast.Expression {
 		return nil
 	}
 	leftExp := prefix()
+	if leftExp == nil {
+		return nil
+	}
 
 	for !p.peekTokenIs(token.SEMICOLON) && precedence < p.peekPrecedence() {
 		if p.curTokenIs(token.RBRACE) && p.peekToken.Line > p.curToken.Line &&
@@ -372,6 +413,9 @@ func (p *Parser) parseExpression(precedence int) ast.Expression {
 
 		p.nextToken()
 		leftExp = infix(leftExp)
+		if leftExp == nil {
+			return nil
+		}
 	}
 
 	return leftExp
@@ -389,8 +433,14 @@ func (p *Parser) noPrefixParseFnError(t token.TokenType) {
 }
 
 func (p *Parser) peekPrecedence() int {
-	if p, ok := precedences[p.peekToken.Type]; ok {
-		return p
+	if p.peekToken.Type == token.QUESTION {
+		if p.isTernaryQuestionAhead() {
+			return CONDITIONAL
+		}
+		return INDEX
+	}
+	if prec, ok := precedences[p.peekToken.Type]; ok {
+		return prec
 	}
 	return LOWEST
 }
@@ -466,6 +516,9 @@ func (p *Parser) parsePrefixExpression() ast.Expression {
 	}
 	p.nextToken()
 	expression.Right = p.parseExpression(PREFIX)
+	if expression.Right == nil {
+		return nil
+	}
 	return expression
 }
 
@@ -491,6 +544,7 @@ func (p *Parser) parseInfixExpression(left ast.Expression) ast.Expression {
 }
 
 func (p *Parser) parseGroupedExpression() ast.Expression {
+	defer p.enterBracketScope()()
 	lparenToken := p.curToken
 	if p.peekTokenIs(token.RPAREN) {
 		p.nextToken() // consume ')'
@@ -499,6 +553,9 @@ func (p *Parser) parseGroupedExpression() ast.Expression {
 
 	p.nextToken()
 	exp := p.parseExpression(LOWEST)
+	if exp == nil {
+		return nil
+	}
 
 	if p.peekTokenIs(token.COMMA) {
 		elements := []ast.Expression{exp}
@@ -509,7 +566,11 @@ func (p *Parser) parseGroupedExpression() ast.Expression {
 				break
 			}
 			p.nextToken() // start of next expression
-			elements = append(elements, p.parseExpression(LOWEST))
+			nextEl := p.parseExpression(LOWEST)
+			if nextEl == nil {
+				return nil
+			}
+			elements = append(elements, nextEl)
 		}
 		if !p.expectPeek(token.RPAREN) {
 			return nil
@@ -526,23 +587,10 @@ func (p *Parser) parseGroupedExpression() ast.Expression {
 func (p *Parser) parseIfExpression() ast.Expression {
 	expression := &ast.IfExpression{Token: p.curToken}
 
-	hasParen := false
-	if p.peekTokenIs(token.LPAREN) {
-		hasParen = true
-		p.nextToken()
-	}
-
 	p.nextToken()
 	expression.Condition = p.parseExpression(LOWEST)
-
-	if hasParen {
-		if !p.expectPeek(token.RPAREN) {
-			if p.peekTokenIs(token.LBRACE) {
-				p.nextToken()
-				_ = p.parseBlockStatement()
-			}
-			return nil
-		}
+	if expression.Condition == nil {
+		return nil
 	}
 
 	if !p.expectPeek(token.LBRACE) {
@@ -555,10 +603,14 @@ func (p *Parser) parseIfExpression() ast.Expression {
 		p.nextToken()
 		if p.peekTokenIs(token.IF) {
 			p.nextToken()
+			elseIfToken := p.curToken
 			elseIf := p.parseIfExpression()
-			stmt := &ast.ExpressionStatement{Token: p.curToken, Expression: elseIf}
+			if elseIf == nil {
+				return nil
+			}
+			stmt := &ast.ExpressionStatement{Token: elseIfToken, Expression: elseIf}
 			expression.Alternative = &ast.BlockStatement{
-				Token:      p.curToken,
+				Token:      elseIfToken,
 				Statements: []ast.Statement{stmt},
 			}
 		} else {
@@ -573,6 +625,7 @@ func (p *Parser) parseIfExpression() ast.Expression {
 }
 
 func (p *Parser) parseBlockStatement() *ast.BlockStatement {
+	defer p.enterBracketScope()()
 	block := &ast.BlockStatement{Token: p.curToken}
 	block.Statements = []ast.Statement{}
 
@@ -606,7 +659,10 @@ func (p *Parser) parseFunctionLiteral() ast.Expression {
 		return nil
 	}
 
-	params, defaults, destructStmts := p.parseFunctionParameters()
+	params, defaults, destructStmts, ok := p.parseFunctionParameters()
+	if !ok {
+		return nil
+	}
 	lit.Parameters = params
 	lit.Defaults = defaults
 
@@ -678,6 +734,10 @@ func (p *Parser) parseArrayPattern() *ast.ArrayPattern {
 			pattern.Elements = append(pattern.Elements, ident)
 		} else if p.curTokenIs(token.RBRACKET) {
 			break
+		} else {
+			errMsg := fmt.Sprintf("line %d, col %d: invalid token '%s' in array destructuring pattern", p.curToken.Line, p.curToken.Col, p.curToken.Literal)
+			p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, fmt.Sprintf("unexpected token '%s' in array destructuring pattern", p.curToken.Literal))
+			return nil
 		}
 
 		if p.peekTokenIs(token.COMMA) {
@@ -685,7 +745,16 @@ func (p *Parser) parseArrayPattern() *ast.ArrayPattern {
 		} else if p.peekTokenIs(token.RBRACKET) {
 			p.nextToken()
 			break
+		} else {
+			p.peekError(token.RBRACKET)
+			return nil
 		}
+	}
+
+	if !p.curTokenIs(token.RBRACKET) {
+		errMsg := fmt.Sprintf("line %d, col %d: unclosed array destructuring pattern", pattern.Token.Line, pattern.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed array destructuring pattern: expected ']'")
+		return nil
 	}
 
 	return pattern
@@ -713,6 +782,10 @@ func (p *Parser) parseTuplePattern() *ast.TuplePattern {
 			pattern.Elements = append(pattern.Elements, ident)
 		} else if p.curTokenIs(token.RPAREN) {
 			break
+		} else {
+			errMsg := fmt.Sprintf("line %d, col %d: invalid token '%s' in tuple destructuring pattern", p.curToken.Line, p.curToken.Col, p.curToken.Literal)
+			p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, fmt.Sprintf("unexpected token '%s' in tuple destructuring pattern", p.curToken.Literal))
+			return nil
 		}
 
 		if p.peekTokenIs(token.COMMA) {
@@ -720,7 +793,16 @@ func (p *Parser) parseTuplePattern() *ast.TuplePattern {
 		} else if p.peekTokenIs(token.RPAREN) {
 			p.nextToken()
 			break
+		} else {
+			p.peekError(token.RPAREN)
+			return nil
 		}
+	}
+
+	if !p.curTokenIs(token.RPAREN) {
+		errMsg := fmt.Sprintf("line %d, col %d: unclosed tuple destructuring pattern", pattern.Token.Line, pattern.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed tuple destructuring pattern: expected ')'")
+		return nil
 	}
 
 	return pattern
@@ -730,6 +812,9 @@ func (p *Parser) parseAwaitExpression() ast.Expression {
 	expr := &ast.AwaitExpression{Token: p.curToken}
 	p.nextToken()
 	expr.Value = p.parseExpression(PREFIX)
+	if expr.Value == nil {
+		return nil
+	}
 	return expr
 }
 
@@ -744,6 +829,9 @@ func (p *Parser) parseComptimeExpression() ast.Expression {
 
 	p.nextToken()
 	expr.Value = p.parseExpression(PREFIX)
+	if expr.Value == nil {
+		return nil
+	}
 	return expr
 }
 
@@ -762,6 +850,10 @@ func (p *Parser) parseHashPattern() *ast.HashPattern {
 			pattern.Keys = append(pattern.Keys, ident)
 		} else if p.curTokenIs(token.RBRACE) {
 			break
+		} else {
+			errMsg := fmt.Sprintf("line %d, col %d: invalid token '%s' in hash destructuring pattern", p.curToken.Line, p.curToken.Col, p.curToken.Literal)
+			p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, fmt.Sprintf("unexpected token '%s' in hash destructuring pattern", p.curToken.Literal))
+			return nil
 		}
 
 		if p.peekTokenIs(token.COMMA) {
@@ -769,7 +861,16 @@ func (p *Parser) parseHashPattern() *ast.HashPattern {
 		} else if p.peekTokenIs(token.RBRACE) {
 			p.nextToken()
 			break
+		} else {
+			p.peekError(token.RBRACE)
+			return nil
 		}
+	}
+
+	if !p.curTokenIs(token.RBRACE) {
+		errMsg := fmt.Sprintf("line %d, col %d: unclosed hash destructuring pattern", pattern.Token.Line, pattern.Token.Col)
+		p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unclosed hash destructuring pattern: expected '}'")
+		return nil
 	}
 
 	return pattern
@@ -789,7 +890,8 @@ func (p *Parser) parseAsyncFunctionLiteral() ast.Expression {
 	return lit
 }
 
-func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Expression, []ast.Statement) {
+func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Expression, []ast.Statement, bool) {
+	defer p.enterBracketScope()()
 	identifiers := []*ast.Identifier{}
 	defaults := make(map[string]ast.Expression)
 	destructStmts := []ast.Statement{}
@@ -797,13 +899,16 @@ func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Ex
 
 	if p.peekTokenIs(token.RPAREN) {
 		p.nextToken()
-		return identifiers, defaults, destructStmts
+		return identifiers, defaults, destructStmts, true
 	}
 
-	parseOneParam := func() {
+	parseOneParam := func() bool {
 		if p.peekTokenIs(token.LBRACE) {
 			p.nextToken()
 			pattern := p.parseHashPattern()
+			if pattern == nil {
+				return false
+			}
 			p.destructCounter++
 			synthName := fmt.Sprintf("__param_destruct_%d", p.destructCounter)
 			ident := &ast.Identifier{Token: token.Token{Type: token.IDENT, Literal: synthName}, Value: synthName}
@@ -813,9 +918,13 @@ func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Ex
 				Pattern: pattern,
 				Value:   ident,
 			})
+			return true
 		} else if p.peekTokenIs(token.LBRACKET) {
 			p.nextToken()
 			pattern := p.parseArrayPattern()
+			if pattern == nil {
+				return false
+			}
 			p.destructCounter++
 			synthName := fmt.Sprintf("__param_destruct_%d", p.destructCounter)
 			ident := &ast.Identifier{Token: token.Token{Type: token.IDENT, Literal: synthName}, Value: synthName}
@@ -825,7 +934,8 @@ func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Ex
 				Pattern: pattern,
 				Value:   ident,
 			})
-		} else {
+			return true
+		} else if p.peekTokenIs(token.IDENT) || p.peekTokenIs(token.YIELD) {
 			p.nextToken()
 			ident := &ast.Identifier{Token: p.curToken, Value: p.curToken.Literal}
 			if seen[ident.Value] {
@@ -839,39 +949,66 @@ func (p *Parser) parseFunctionParameters() ([]*ast.Identifier, map[string]ast.Ex
 				p.nextToken() // consume '='
 				p.nextToken() // move to default expr
 				defaultVal := p.parseExpression(LOWEST)
+				if defaultVal == nil {
+					return false
+				}
 				defaults[ident.Value] = defaultVal
 			}
+			return true
+		} else {
+			p.peekError(token.IDENT)
+			return false
 		}
 	}
 
-	parseOneParam()
+	if !parseOneParam() {
+		return nil, nil, nil, false
+	}
 
 	for p.peekTokenIs(token.COMMA) {
-		p.nextToken()
-		parseOneParam()
+		p.nextToken() // consume ','
+		if p.peekTokenIs(token.RPAREN) {
+			errMsg := fmt.Sprintf("line %d, col %d: trailing comma in function parameter list", p.curToken.Line, p.curToken.Col)
+			p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, "unexpected trailing comma in function parameter list")
+			return nil, nil, nil, false
+		}
+		if !parseOneParam() {
+			return nil, nil, nil, false
+		}
 	}
 
 	if !p.expectPeek(token.RPAREN) {
-		return nil, nil, nil
+		return nil, nil, nil, false
 	}
 
-	return identifiers, defaults, destructStmts
+	return identifiers, defaults, destructStmts, true
 }
 
 func (p *Parser) parseSpreadExpression() ast.Expression {
 	expr := &ast.SpreadExpression{Token: p.curToken}
 	p.nextToken()
 	expr.Value = p.parseExpression(PREFIX)
+	if expr.Value == nil {
+		return nil
+	}
 	return expr
 }
 
 func (p *Parser) parseCallExpression(function ast.Expression) ast.Expression {
+	if function == nil {
+		return nil
+	}
 	exp := &ast.CallExpression{Token: p.curToken, Function: function}
-	exp.Arguments = p.parseExpressionList(token.RPAREN)
+	args := p.parseExpressionList(token.RPAREN)
+	if args == nil {
+		return nil
+	}
+	exp.Arguments = args
 	return exp
 }
 
 func (p *Parser) parseExpressionList(end token.TokenType) []ast.Expression {
+	defer p.enterBracketScope()()
 	list := []ast.Expression{}
 
 	if p.peekTokenIs(end) {
@@ -880,12 +1017,25 @@ func (p *Parser) parseExpressionList(end token.TokenType) []ast.Expression {
 	}
 
 	p.nextToken()
-	list = append(list, p.parseExpression(LOWEST))
+	first := p.parseExpression(LOWEST)
+	if first == nil {
+		return nil
+	}
+	list = append(list, first)
 
 	for p.peekTokenIs(token.COMMA) {
+		p.nextToken() // consume ','
+		if p.peekTokenIs(end) {
+			errMsg := fmt.Sprintf("line %d, col %d: trailing comma before %s", p.curToken.Line, p.curToken.Col, end)
+			p.addSyntaxError(p.curToken.Line, p.curToken.Col, errMsg, fmt.Sprintf("unexpected trailing comma before '%s'", end))
+			return nil
+		}
 		p.nextToken()
-		p.nextToken()
-		list = append(list, p.parseExpression(LOWEST))
+		el := p.parseExpression(LOWEST)
+		if el == nil {
+			return nil
+		}
+		list = append(list, el)
 	}
 
 	if !p.expectPeek(end) {
@@ -897,24 +1047,35 @@ func (p *Parser) parseExpressionList(end token.TokenType) []ast.Expression {
 
 func (p *Parser) parseArrayLiteral() ast.Expression {
 	array := &ast.ArrayLiteral{Token: p.curToken}
-	array.Elements = p.parseExpressionList(token.RBRACKET)
+	elems := p.parseExpressionList(token.RBRACKET)
+	if elems == nil {
+		return nil
+	}
+	array.Elements = elems
 	return array
 }
 
 func (p *Parser) parseHashLiteral() ast.Expression {
+	defer p.enterBracketScope()()
 	hash := &ast.HashLiteral{Token: p.curToken}
 	hash.Pairs = make(map[ast.Expression]ast.Expression)
 	hash.Entries = []ast.HashEntry{}
 
-	for !p.peekTokenIs(token.RBRACE) {
+	for !p.peekTokenIs(token.RBRACE) && !p.peekTokenIs(token.EOF) {
 		p.nextToken()
 
 		if p.curTokenIs(token.ELLIPSIS) {
 			spreadExpr := p.parseSpreadExpression()
+			if spreadExpr == nil {
+				return nil
+			}
 			hash.Entries = append(hash.Entries, ast.HashEntry{Key: spreadExpr, Value: nil})
 			hash.Pairs[spreadExpr] = nil
 		} else {
 			key := p.parseExpression(LOWEST)
+			if key == nil {
+				return nil
+			}
 
 			if !p.expectPeek(token.COLON) {
 				return nil
@@ -922,6 +1083,9 @@ func (p *Parser) parseHashLiteral() ast.Expression {
 
 			p.nextToken()
 			val := p.parseExpression(LOWEST)
+			if val == nil {
+				return nil
+			}
 
 			hash.Entries = append(hash.Entries, ast.HashEntry{Key: key, Value: val})
 			hash.Pairs[key] = val
@@ -940,6 +1104,10 @@ func (p *Parser) parseHashLiteral() ast.Expression {
 }
 
 func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
+	if left == nil {
+		return nil
+	}
+	defer p.enterBracketScope()()
 	tok := p.curToken // '['
 	p.nextToken()
 
@@ -953,7 +1121,7 @@ func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
 			p.nextToken() // consume second ':'
 			if !p.curTokenIs(token.RBRACKET) {
 				sliceExp.Step = p.parseExpression(LOWEST)
-				if !p.expectPeek(token.RBRACKET) {
+				if sliceExp.Step == nil || !p.expectPeek(token.RBRACKET) {
 					return nil
 				}
 			}
@@ -965,12 +1133,15 @@ func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
 		}
 
 		sliceExp.End = p.parseExpression(LOWEST)
+		if sliceExp.End == nil {
+			return nil
+		}
 		if p.peekTokenIs(token.COLON) {
 			p.nextToken() // curToken is now ':'
 			p.nextToken() // consume second ':'
 			if !p.curTokenIs(token.RBRACKET) {
 				sliceExp.Step = p.parseExpression(LOWEST)
-				if !p.expectPeek(token.RBRACKET) {
+				if sliceExp.Step == nil || !p.expectPeek(token.RBRACKET) {
 					return nil
 				}
 			}
@@ -984,6 +1155,9 @@ func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
 	}
 
 	startOrIndex := p.parseExpression(LOWEST)
+	if startOrIndex == nil {
+		return nil
+	}
 
 	// Case 2: Start is provided (or it's an IndexExpression)
 	if p.peekTokenIs(token.COLON) {
@@ -996,7 +1170,7 @@ func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
 			p.nextToken() // consume second ':'
 			if !p.curTokenIs(token.RBRACKET) {
 				sliceExp.Step = p.parseExpression(LOWEST)
-				if !p.expectPeek(token.RBRACKET) {
+				if sliceExp.Step == nil || !p.expectPeek(token.RBRACKET) {
 					return nil
 				}
 			}
@@ -1008,12 +1182,15 @@ func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
 		}
 
 		sliceExp.End = p.parseExpression(LOWEST)
+		if sliceExp.End == nil {
+			return nil
+		}
 		if p.peekTokenIs(token.COLON) {
 			p.nextToken() // curToken is now ':'
 			p.nextToken() // consume second ':'
 			if !p.curTokenIs(token.RBRACKET) {
 				sliceExp.Step = p.parseExpression(LOWEST)
-				if !p.expectPeek(token.RBRACKET) {
+				if sliceExp.Step == nil || !p.expectPeek(token.RBRACKET) {
 					return nil
 				}
 			}
@@ -1035,6 +1212,9 @@ func (p *Parser) parseIndexExpression(left ast.Expression) ast.Expression {
 }
 
 func (p *Parser) parsePipeExpression(left ast.Expression) ast.Expression {
+	if left == nil {
+		return nil
+	}
 	exp := &ast.PipeExpression{
 		Token: p.curToken,
 		Left:  left,
@@ -1042,6 +1222,9 @@ func (p *Parser) parsePipeExpression(left ast.Expression) ast.Expression {
 	precedence := p.curPrecedence()
 	p.nextToken()
 	exp.Right = p.parseExpression(precedence)
+	if exp.Right == nil {
+		return nil
+	}
 	return exp
 }
 
@@ -1052,16 +1235,58 @@ func (p *Parser) parseYieldExpression() ast.Expression {
 	}
 	p.nextToken()
 	exp.Value = p.parseExpression(LOWEST)
+	if exp.Value == nil {
+		return nil
+	}
 	return exp
 }
 
-func (p *Parser) hasMatchingColonAhead() bool {
-	l := *p.l
+func isStatementBoundaryKeyword(t token.TokenType) bool {
+	switch t {
+	case token.LET, token.CONST, token.RETURN, token.WHILE, token.FOR,
+		token.IMPORT, token.STRUCT, token.ENUM, token.BREAK, token.CONTINUE,
+		token.TRY, token.CATCH, token.FINALLY, token.THROW, token.DEFER,
+		token.CASE, token.DEFAULT, token.ELSE:
+		return true
+	}
+	return false
+}
+
+func isAmbiguousTernaryStarter(t token.TokenType) bool {
+	switch t {
+	case token.MINUS, token.SEND_RECV, token.LPAREN, token.LBRACKET:
+		return true
+	}
+	return false
+}
+
+func (p *Parser) scanMatchingColonAhead(firstTok token.Token, l lexer.Lexer) bool {
+	if p.prefixParseFns[firstTok.Type] == nil {
+		return false
+	}
+
+	isSelfAmbiguous := isAmbiguousTernaryStarter(firstTok.Type)
 	depth := 0
-	questionCount := 0
-	// p.peekToken has already been consumed from p.l by the parser lookahead,
-	// so start scanning from p.peekToken before pulling further tokens from l.
-	tok := p.peekToken
+	neededColons := 1 + p.ternaryDepth
+	tok := firstTok
+	hasBuffered := false
+	var buffered token.Token
+
+	advance := func() token.Token {
+		if hasBuffered {
+			hasBuffered = false
+			return buffered
+		}
+		return l.NextToken()
+	}
+	peekNext := func() token.Token {
+		if !hasBuffered {
+			buffered = l.NextToken()
+			hasBuffered = true
+		}
+		return buffered
+	}
+
 	for {
 		if tok.Type == token.EOF || tok.Type == token.SEMICOLON {
 			return false
@@ -1074,23 +1299,41 @@ func (p *Parser) hasMatchingColonAhead() bool {
 			}
 			depth--
 		} else if depth == 0 {
-			if tok.Type == token.COMMA {
+			if tok.Type == token.COMMA || isStatementBoundaryKeyword(tok.Type) {
 				return false
 			} else if tok.Type == token.QUESTION {
-				questionCount++
+				nextTok := peekNext()
+				if p.prefixParseFns[nextTok.Type] != nil {
+					if isSelfAmbiguous || !isAmbiguousTernaryStarter(nextTok.Type) {
+						neededColons++
+					}
+				}
 			} else if tok.Type == token.COLON {
-				if questionCount > 0 {
-					questionCount--
-				} else {
+				neededColons--
+				if neededColons == 0 {
 					return true
 				}
 			}
 		}
-		tok = l.NextToken()
+		tok = advance()
 	}
 }
 
+func (p *Parser) isTernaryQuestionAhead() bool {
+	l := *p.l
+	firstTok := l.NextToken()
+	return p.scanMatchingColonAhead(firstTok, l)
+}
+
+func (p *Parser) hasMatchingColonAhead() bool {
+	l := *p.l
+	return p.scanMatchingColonAhead(p.peekToken, l)
+}
+
 func (p *Parser) parseTernaryExpression(condition ast.Expression) ast.Expression {
+	if condition == nil {
+		return nil
+	}
 	if p.peekTokenIs(token.SEMICOLON) || p.peekTokenIs(token.RPAREN) || p.peekTokenIs(token.RBRACKET) ||
 		p.peekTokenIs(token.RBRACE) || p.peekTokenIs(token.COMMA) || p.peekTokenIs(token.COLON) ||
 		!p.hasMatchingColonAhead() {
@@ -1105,16 +1348,27 @@ func (p *Parser) parseTernaryExpression(condition ast.Expression) ast.Expression
 		Condition: condition,
 	}
 	p.nextToken() // consume '?'
+	p.ternaryDepth++
 	exp.Consequence = p.parseExpression(LOWEST)
+	p.ternaryDepth--
+	if exp.Consequence == nil {
+		return nil
+	}
 	if !p.expectPeek(token.COLON) {
 		return nil
 	}
 	p.nextToken()                                       // consume ':'
 	exp.Alternative = p.parseExpression(CONDITIONAL - 1) // right-associative
+	if exp.Alternative == nil {
+		return nil
+	}
 	return exp
 }
 
 func (p *Parser) parseNullCoalesceExpression(left ast.Expression) ast.Expression {
+	if left == nil {
+		return nil
+	}
 	exp := &ast.NullCoalesceExpression{
 		Token: p.curToken,
 		Left:  left,
@@ -1122,26 +1376,36 @@ func (p *Parser) parseNullCoalesceExpression(left ast.Expression) ast.Expression
 	precedence := p.curPrecedence()
 	p.nextToken() // consume '??'
 	exp.Right = p.parseExpression(precedence)
+	if exp.Right == nil {
+		return nil
+	}
 	return exp
 }
 
 func (p *Parser) parseOptionalChainExpression(left ast.Expression) ast.Expression {
+	if left == nil {
+		return nil
+	}
 	dotToken := p.curToken // '?.'
 	if p.peekTokenIs(token.IDENT) || token.IsKeyword(p.peekToken.Type) {
 		p.nextToken()
 		field := &ast.Identifier{Token: p.curToken, Value: p.curToken.Literal}
 		return &ast.OptionalDotExpression{Token: dotToken, Left: left, Field: field}
 	} else if p.peekTokenIs(token.LBRACKET) {
+		defer p.enterBracketScope()()
 		p.nextToken() // curToken is now '['
 		p.nextToken() // start of index
 		idx := p.parseExpression(LOWEST)
-		if !p.expectPeek(token.RBRACKET) {
+		if idx == nil || !p.expectPeek(token.RBRACKET) {
 			return nil
 		}
 		return &ast.OptionalIndexExpression{Token: dotToken, Left: left, Index: idx}
 	} else if p.peekTokenIs(token.LPAREN) {
 		p.nextToken() // curToken is now '('
 		args := p.parseExpressionList(token.RPAREN)
+		if args == nil {
+			return nil
+		}
 		return &ast.OptionalCallExpression{Token: dotToken, Function: left, Arguments: args}
 	}
 	p.peekError(token.IDENT)
@@ -1161,10 +1425,91 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 	n := len(runes)
 	var textBuf strings.Builder
 
+	curLine := tok.Line
+	curCol := tok.Col + 2
+
+	advancePos := func(from, to int) {
+		for k := from; k < to && k < n; k++ {
+			if runes[k] == '\n' {
+				curLine++
+				curCol = 1
+			} else {
+				curCol++
+			}
+		}
+	}
+
+	var skipQuotedString func(pos int, quote rune, isFormat bool) int
+	var skipInterpExpr func(pos int) int
+
+	skipInterpExpr = func(pos int) int {
+		depth := 1
+		for pos < n && depth > 0 {
+			r := runes[pos]
+			if (r == 'f' || r == 'F') && pos+1 < n && runes[pos+1] == '"' {
+				pos = skipQuotedString(pos+1, '"', true)
+				continue
+			}
+			if r == '`' {
+				pos = skipQuotedString(pos, '`', true)
+				continue
+			}
+			if r == '"' {
+				pos = skipQuotedString(pos, '"', false)
+				continue
+			}
+			if r == '{' {
+				depth++
+			} else if r == '}' {
+				depth--
+				if depth == 0 {
+					return pos
+				}
+			}
+			pos++
+		}
+		return pos
+	}
+
+	skipQuotedString = func(pos int, quote rune, isFormat bool) int {
+		pos++ // consume opening quote
+		for pos < n {
+			r := runes[pos]
+			if r == '\\' && pos+1 < n {
+				pos += 2
+				continue
+			}
+			if r == quote {
+				return pos + 1
+			}
+			if isFormat {
+				if r == '{' && pos+1 < n && runes[pos+1] == '{' {
+					pos += 2
+					continue
+				}
+				if r == '}' && pos+1 < n && runes[pos+1] == '}' {
+					pos += 2
+					continue
+				}
+				if r == '{' {
+					endIdx := skipInterpExpr(pos + 1)
+					if endIdx < n && runes[endIdx] == '}' {
+						pos = endIdx + 1
+					} else {
+						pos = endIdx
+					}
+					continue
+				}
+			}
+			pos++
+		}
+		return pos
+	}
+
 	flushText := func() {
 		if textBuf.Len() > 0 {
 			exp.Parts = append(exp.Parts, &ast.StringLiteral{
-				Token: token.Token{Type: token.STRING, Literal: textBuf.String(), Line: tok.Line, Col: tok.Col},
+				Token: token.Token{Type: token.STRING, Literal: textBuf.String(), Line: curLine, Col: curCol},
 				Value: textBuf.String(),
 			})
 			textBuf.Reset()
@@ -1178,31 +1523,38 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 			switch next {
 			case '{', '}', '$', '\\', '"', '`', '\'':
 				textBuf.WriteRune(next)
+				advancePos(i, i+2)
 				i += 2
 				continue
 			case 'n':
 				textBuf.WriteRune('\n')
+				advancePos(i, i+2)
 				i += 2
 				continue
 			case 't':
 				textBuf.WriteRune('\t')
+				advancePos(i, i+2)
 				i += 2
 				continue
 			case 'r':
 				textBuf.WriteRune('\r')
+				advancePos(i, i+2)
 				i += 2
 				continue
 			case 'e':
 				textBuf.WriteRune(0x1b)
+				advancePos(i, i+2)
 				i += 2
 				continue
 			case '0':
 				if i+3 < n && runes[i+2] == '3' && runes[i+3] == '3' {
 					textBuf.WriteRune(0x1b)
+					advancePos(i, i+4)
 					i += 4
 					continue
 				}
 				textBuf.WriteRune(0)
+				advancePos(i, i+2)
 				i += 2
 				continue
 			case 'x':
@@ -1210,6 +1562,7 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 					hexStr := string(runes[i+2 : i+4])
 					if val, err := strconv.ParseInt(hexStr, 16, 32); err == nil {
 						textBuf.WriteRune(rune(val))
+						advancePos(i, i+4)
 						i += 4
 						continue
 					}
@@ -1219,6 +1572,7 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 					hexStr := string(runes[i+2 : i+6])
 					if val, err := strconv.ParseInt(hexStr, 16, 32); err == nil {
 						textBuf.WriteRune(rune(val))
+						advancePos(i, i+6)
 						i += 6
 						continue
 					}
@@ -1226,6 +1580,7 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 			}
 			textBuf.WriteRune('\\')
 			textBuf.WriteRune(next)
+			advancePos(i, i+2)
 			i += 2
 			continue
 		}
@@ -1233,11 +1588,13 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 		// Double braces escape: {{ -> {, }} -> }
 		if runes[i] == '{' && i+1 < n && runes[i+1] == '{' {
 			textBuf.WriteRune('{')
+			advancePos(i, i+2)
 			i += 2
 			continue
 		}
 		if runes[i] == '}' && i+1 < n && runes[i+1] == '}' {
 			textBuf.WriteRune('}')
+			advancePos(i, i+2)
 			i += 2
 			continue
 		}
@@ -1247,67 +1604,71 @@ func (p *Parser) parseInterpolatedStringLiteral() ast.Expression {
 		startExpr := 0
 		if runes[i] == '$' && i+1 < n && runes[i+1] == '{' {
 			isExpr = true
+			advancePos(i, i+2)
 			i += 2
 			startExpr = i
 		} else if runes[i] == '{' {
 			isExpr = true
+			advancePos(i, i+1)
 			i += 1
 			startExpr = i
 		}
 
 		if isExpr {
 			flushText()
-			depth := 1
-			inStr := false
-			var strQuote rune
-			for i < n && depth > 0 {
-				r := runes[i]
-				if inStr {
-					if r == '\\' && i+1 < n {
-						i += 2
-						continue
-					}
-					if r == strQuote {
-						inStr = false
-					}
-					i++
-					continue
-				}
-				if r == '"' || r == '\'' {
-					inStr = true
-					strQuote = r
-					i++
-					continue
-				}
-				if r == '{' {
-					depth++
-				} else if r == '}' {
-					depth--
-					if depth == 0 {
-						break
-					}
-				}
-				i++
+			exprLine := curLine
+			exprCol := curCol
+			endExpr := skipInterpExpr(startExpr)
+			if endExpr >= n || runes[endExpr] != '}' {
+				errMsg := fmt.Sprintf("line %d, col %d: unclosed interpolation expression in format string", exprLine, exprCol)
+				p.addSyntaxError(exprLine, exprCol, errMsg, "unclosed interpolation expression in format string")
+				return nil
 			}
-			exprStr := string(runes[startExpr:i])
-			if i < n && runes[i] == '}' {
-				i++ // consume closing '}'
-			}
+			exprStr := string(runes[startExpr:endExpr])
+			advancePos(startExpr, endExpr+1)
+			i = endExpr + 1
+
 			// Parse inner expression
 			subLexer := lexer.New(exprStr)
 			subParser := New(subLexer)
 			parsedExpr := subParser.parseExpression(LOWEST)
 			if len(subParser.errors) > 0 {
-				p.errors = append(p.errors, subParser.errors...)
-				p.SyntaxErrors = append(p.SyntaxErrors, subParser.SyntaxErrors...)
+				for idx, se := range subParser.SyntaxErrors {
+					adjLine := exprLine + se.Line - 1
+					adjCol := se.Col
+					if se.Line == 1 {
+						adjCol = exprCol + se.Col - 1
+					}
+					errMsg := subParser.errors[idx]
+					if se.Message != "" {
+						errMsg = fmt.Sprintf("line %d, col %d: %s", adjLine, adjCol, se.Message)
+					}
+					p.addSyntaxError(adjLine, adjCol, errMsg, se.Message)
+				}
+				for idx := len(subParser.SyntaxErrors); idx < len(subParser.errors); idx++ {
+					p.errors = append(p.errors, subParser.errors[idx])
+				}
+				return nil
 			}
-			if parsedExpr != nil {
-				exp.Parts = append(exp.Parts, parsedExpr)
+			if !subParser.peekTokenIs(token.EOF) {
+				adjLine := exprLine + subParser.peekToken.Line - 1
+				adjCol := subParser.peekToken.Col
+				if subParser.peekToken.Line == 1 {
+					adjCol = exprCol + subParser.peekToken.Col - 1
+				}
+				errMsg := fmt.Sprintf("line %d, col %d: unexpected trailing token '%s' in interpolated expression", adjLine, adjCol, subParser.peekToken.Literal)
+				p.addSyntaxError(adjLine, adjCol, errMsg, fmt.Sprintf("unexpected trailing token '%s' in interpolated expression", subParser.peekToken.Literal))
+				return nil
 			}
+			if parsedExpr == nil {
+				return nil
+			}
+			exp.Parts = append(exp.Parts, parsedExpr)
 			continue
 		}
 
 		textBuf.WriteRune(runes[i])
+		advancePos(i, i+1)
 		i++
 	}
 

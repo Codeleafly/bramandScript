@@ -15,42 +15,59 @@ let repeat = fn(s, count) {
 };
 
 let pad_left = fn(s, target_len, pad_char) {
+    if s == null { s = ""; }
+    if pad_char == null || len(pad_char) == 0 {
+        pad_char = " ";
+    }
     let current_len = len(s);
     if current_len >= target_len {
         return s;
     }
     let needed = target_len - current_len;
-    return repeat(pad_char, needed) + s;
+    let pad_str = "";
+    while len(pad_str) < needed {
+        pad_str = pad_str + pad_char;
+    }
+    if len(pad_str) > needed {
+        pad_str = substring(pad_str, 0, needed);
+    }
+    return pad_str + s;
 };
 
 let pad_right = fn(s, target_len, pad_char) {
+    if s == null { s = ""; }
+    if pad_char == null || len(pad_char) == 0 {
+        pad_char = " ";
+    }
     let current_len = len(s);
     if current_len >= target_len {
         return s;
     }
     let needed = target_len - current_len;
-    return s + repeat(pad_char, needed);
+    let pad_str = "";
+    while len(pad_str) < needed {
+        pad_str = pad_str + pad_char;
+    }
+    if len(pad_str) > needed {
+        pad_str = substring(pad_str, 0, needed);
+    }
+    return s + pad_str;
 };
 
 let char_at = fn(s, idx) {
-    if idx < 0 || idx >= len(s) {
+    if s == null || idx < 0 || idx >= len(s) {
         return "";
     }
-    return s[idx];
+    return substring(s, idx, idx + 1);
 };
 
 let slice = fn(s, start, end) {
+    if s == null { return ""; }
     let l = len(s);
-    if start < 0 { start = 0; }
-    if end > l { end = l; }
+    if start == null || start < 0 { start = 0; }
+    if end == null || end > l { end = l; }
     if start >= end { return ""; }
-    let res = "";
-    let i = start;
-    while i < end {
-        res = res + s[i];
-        i = i + 1;
-    }
-    return res;
+    return substring(s, start, end);
 };
 
 let starts_with = fn(s, prefix) {
@@ -94,6 +111,11 @@ let is_empty = fn(s) {
 };
 
 let truncate = fn(s, max_len, suffix) {
+    if s == null { return ""; }
+    if max_len == null || max_len <= 0 {
+        return "";
+    }
+    if suffix == null { suffix = ""; }
     if len(s) <= max_len {
         return s;
     }

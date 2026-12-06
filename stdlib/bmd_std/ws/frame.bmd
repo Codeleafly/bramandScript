@@ -22,13 +22,16 @@ let normalize_mask_key = fn(k) {
     return [b[0], b[1], b[2], b[3]];
 };
 
+let MAX_FRAME_PAYLOAD = 16777216; // 16MB frame payload cap
+
 // Encodes data into an RFC 6455 binary frame.
 // Parameters:
 //   data: string, bytes, or null
-//   opcode: integer opcode (0x1 Text, 0x2 Binary, 0x8 Close, 0x9 Ping, 0xA Pong)
+//   opcode: integer opcode (0x0 Cont, 0x1 Text, 0x2 Binary, 0x8 Close, 0x9 Ping, 0xA Pong)
 //   masked: boolean indicating if client-side masking is applied
 //   mask_key: optional 4-byte array, string, or bytes
-let encode_frame = fn(data, opcode = 0x1, masked = false, mask_key = null) {
+//   fin: boolean indicating final fragment (default true)
+let encode_frame = fn(data, opcode = 0x1, masked = false, mask_key = null, fin = true) {
     let payload_bytes = bytes(0);
     if (data != null) {
         if (type(data) == "BYTES") {
@@ -56,7 +59,11 @@ let encode_frame = fn(data, opcode = 0x1, masked = false, mask_key = null) {
     let frame_buf = bytes(total_len);
 
     // Byte 0: FIN (0x80) | (opcode & 0x0F)
-    frame_buf[0] = 0x80 | (opcode & 0x0F);
+    let fin_bit = 0x80;
+    if (fin == false) {
+        fin_bit = 0x00;
+    }
+    frame_buf[0] = fin_bit | (opcode & 0x0F);
 
     // Byte 1: Mask bit | payload length indicator
     let mask_bit = 0;
@@ -104,7 +111,7 @@ let encode_frame = fn(data, opcode = 0x1, masked = false, mask_key = null) {
 // Returns a hash containing frame details, or {"valid": false, ...} if incomplete.
 let decode_frame = fn(raw_input) {
     if (raw_input == null) {
-        return {"valid": false, "error": "Null input", "raw_len": 0};
+        return {"valid": false, "fatal": false, "error": "Null input", "raw_len": 0};
     }
     let b = null;
     if (type(raw_input) == "BYTES") {
@@ -114,7 +121,7 @@ let decode_frame = fn(raw_input) {
     }
 
     if (len(b) < 2) {
-        return {"valid": false, "error": "IncompleteHeader", "raw_len": 0};
+        return {"valid": false, "fatal": false, "error": "IncompleteHeader", "raw_len": 0};
     }
 
     let b0 = b[0];
@@ -133,22 +140,35 @@ let decode_frame = fn(raw_input) {
 
     if (len_indicator == 126) {
         if (len(b) < offset + 2) {
-            return {"valid": false, "error": "IncompleteExtendedLength16", "raw_len": 0};
+            return {"valid": false, "fatal": false, "error": "IncompleteExtendedLength16", "raw_len": 0};
         }
         payload_len = b.read_u16(offset, "be");
         offset = offset + 2;
     } else if (len_indicator == 127) {
         if (len(b) < offset + 8) {
-            return {"valid": false, "error": "IncompleteExtendedLength64", "raw_len": 0};
+            return {"valid": false, "fatal": false, "error": "IncompleteExtendedLength64", "raw_len": 0};
+        }
+        // RFC 6455 Section 5.2: most significant bit MUST be 0
+        if ((b[offset] & 0x80) != 0) {
+            return {"valid": false, "fatal": true, "error": "Invalid64BitLengthMSB", "raw_len": 0};
         }
         payload_len = b.read_u64(offset, "be");
         offset = offset + 8;
     }
 
+    if (payload_len < 0 || payload_len > MAX_FRAME_PAYLOAD) {
+        return {"valid": false, "fatal": true, "error": "PayloadTooLarge", "raw_len": 0};
+    }
+
+    // RFC 6455 Section 5.5: Control frames MUST NOT be fragmented and MUST have payload <= 125
+    if (opcode >= 0x8 && (!fin || payload_len > 125)) {
+        return {"valid": false, "fatal": true, "error": "InvalidControlFrame", "raw_len": 0};
+    }
+
     let mask_arr = null;
     if (masked) {
         if (len(b) < offset + 4) {
-            return {"valid": false, "error": "IncompleteMaskKey", "raw_len": 0};
+            return {"valid": false, "fatal": false, "error": "IncompleteMaskKey", "raw_len": 0};
         }
         mask_arr = [b[offset], b[offset + 1], b[offset + 2], b[offset + 3]];
         offset = offset + 4;
@@ -158,6 +178,7 @@ let decode_frame = fn(raw_input) {
     if (len(b) < total_len) {
         return {
             "valid": false,
+            "fatal": false,
             "error": "IncompletePayload",
             "needed": total_len - len(b),
             "expected_len": total_len,

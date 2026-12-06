@@ -17,6 +17,18 @@ func toFloat(obj object.Object) (float64, bool) {
 		return o.Value, true
 	case *object.Integer:
 		return float64(o.Value), true
+	case *object.BigInt:
+		if o.Value == nil {
+			return 0, false
+		}
+		f, _ := new(big.Float).SetInt(o.Value).Float64()
+		return f, true
+	case *object.BigFloat:
+		if o.Value == nil {
+			return 0, false
+		}
+		f, _ := o.Value.Float64()
+		return f, true
 	default:
 		return 0, false
 	}
@@ -59,46 +71,125 @@ func nativeToBramandObject(val interface{}) object.Object {
 	}
 }
 
+const maxNativeConversionDepth = 64
+
 func bramandObjectToNative(obj object.Object) interface{} {
+	res, err := bramandObjectToNativeSafe(obj)
+	if err != nil {
+		return "<cyclic>"
+	}
+	return res
+}
+
+func bramandObjectToNativeSafe(obj object.Object) (interface{}, error) {
+	visited := make(map[any]bool)
+	return bramandObjectToNativeDepth(obj, 0, visited)
+}
+
+func bramandObjectToNativeDepth(obj object.Object, depth int, visited map[any]bool) (interface{}, error) {
+	if depth > maxNativeConversionDepth {
+		return nil, fmt.Errorf("maximum nesting depth (%d) exceeded", maxNativeConversionDepth)
+	}
+	if obj == nil {
+		return nil, nil
+	}
 	switch o := obj.(type) {
 	case *object.Integer:
-		return o.Value
+		return o.Value, nil
 	case *object.Float:
-		return o.Value
+		return o.Value, nil
 	case *object.Boolean:
-		return o.Value
+		return o.Value, nil
 	case *object.String:
-		return o.Value
+		return o.Value, nil
 	case *object.Null:
-		return nil
-	case *object.Array:
+		return nil, nil
+	case *object.Bytes:
 		o.Mu.RLock()
-		defer o.Mu.RUnlock()
+		cp := make([]byte, len(o.Value))
+		copy(cp, o.Value)
+		o.Mu.RUnlock()
+		return cp, nil
+	case *object.Tuple:
 		res := make([]interface{}, len(o.Elements))
 		for i, el := range o.Elements {
-			res[i] = bramandObjectToNative(el)
+			v, err := bramandObjectToNativeDepth(el, depth+1, visited)
+			if err != nil {
+				return nil, err
+			}
+			res[i] = v
 		}
-		return res
-	case *object.Hash:
+		return res, nil
+	case *object.Array:
+		if visited[o] {
+			return nil, fmt.Errorf("cyclic array reference detected")
+		}
+		visited[o] = true
+		defer delete(visited, o)
+
 		o.Mu.RLock()
-		defer o.Mu.RUnlock()
-		res := make(map[string]interface{})
-		for _, pair := range o.Pairs {
-			res[pair.Key.Inspect()] = bramandObjectToNative(pair.Value)
+		elems := make([]object.Object, len(o.Elements))
+		copy(elems, o.Elements)
+		o.Mu.RUnlock()
+
+		res := make([]interface{}, len(elems))
+		for i, el := range elems {
+			v, err := bramandObjectToNativeDepth(el, depth+1, visited)
+			if err != nil {
+				return nil, err
+			}
+			res[i] = v
 		}
-		return res
+		return res, nil
+	case *object.Hash:
+		if visited[o] {
+			return nil, fmt.Errorf("cyclic hash reference detected")
+		}
+		visited[o] = true
+		defer delete(visited, o)
+
+		o.Mu.RLock()
+		pairs := make([]object.HashPair, 0, len(o.Pairs))
+		for _, pair := range o.Pairs {
+			pairs = append(pairs, pair)
+		}
+		o.Mu.RUnlock()
+
+		res := make(map[string]interface{}, len(pairs))
+		for _, pair := range pairs {
+			kStr := "null"
+			if pair.Key != nil {
+				if ks, ok := pair.Key.(*object.String); ok {
+					kStr = ks.Value
+				} else {
+					kStr = pair.Key.Inspect()
+				}
+			}
+			v, err := bramandObjectToNativeDepth(pair.Value, depth+1, visited)
+			if err != nil {
+				return nil, err
+			}
+			res[kStr] = v
+		}
+		return res, nil
 	case *object.Vector:
 		res := make([]float64, len(o.Elements))
 		copy(res, o.Elements)
-		return res
+		return res, nil
 	case *object.Matrix:
-		return o.Data
+		return o.Data, nil
 	case *object.BigInt:
-		return o.Value.String()
+		if o.Value == nil {
+			return "0", nil
+		}
+		return o.Value.String(), nil
 	case *object.BigFloat:
-		return o.Value.Text('g', -1)
+		if o.Value == nil {
+			return "0", nil
+		}
+		return o.Value.Text('g', -1), nil
 	default:
-		return o.Inspect()
+		return o.Inspect(), nil
 	}
 }
 
@@ -121,7 +212,32 @@ func init() {
 				case *object.Integer:
 					return arg
 				case *object.Float:
-					return &object.Integer{Value: int64(arg.Value)}
+					if math.IsNaN(arg.Value) || math.IsInf(arg.Value, 0) {
+						return &object.Error{Message: "cannot convert NaN or Inf to integer"}
+					}
+					if arg.Value >= -9223372036854775808.0 && arg.Value < 9223372036854775808.0 {
+						return &object.Integer{Value: int64(arg.Value)}
+					}
+					bf := new(big.Float).SetFloat64(arg.Value)
+					bi, _ := bf.Int(nil)
+					return &object.BigInt{Value: bi}
+				case *object.BigInt:
+					if arg.Value == nil {
+						return &object.Integer{Value: 0}
+					}
+					if arg.Value.IsInt64() {
+						return &object.Integer{Value: arg.Value.Int64()}
+					}
+					return &object.BigInt{Value: new(big.Int).Set(arg.Value)}
+				case *object.BigFloat:
+					if arg.Value == nil || arg.Value.IsInf() {
+						return &object.Error{Message: "cannot convert nil or Inf BigFloat to integer"}
+					}
+					bi, _ := arg.Value.Int(nil)
+					if bi.IsInt64() {
+						return &object.Integer{Value: bi.Int64()}
+					}
+					return &object.BigInt{Value: bi}
 				case *object.String:
 					s := strings.TrimSpace(arg.Value)
 					base := 10
@@ -163,8 +279,20 @@ func init() {
 					return arg
 				case *object.Integer:
 					return &object.Float{Value: float64(arg.Value)}
+				case *object.BigInt:
+					if arg.Value == nil {
+						return &object.Float{Value: 0}
+					}
+					f, _ := new(big.Float).SetInt(arg.Value).Float64()
+					return &object.Float{Value: f}
+				case *object.BigFloat:
+					if arg.Value == nil {
+						return &object.Float{Value: 0}
+					}
+					f, _ := arg.Value.Float64()
+					return &object.Float{Value: f}
 				case *object.String:
-					v, err := strconv.ParseFloat(arg.Value, 64)
+					v, err := strconv.ParseFloat(strings.TrimSpace(arg.Value), 64)
 					if err != nil {
 						return &object.Error{Message: fmt.Sprintf("cannot convert %q to float", arg.Value)}
 					}
@@ -308,7 +436,7 @@ func init() {
 				}
 				b.Mu.RLock()
 				defer b.Mu.RUnlock()
-				if offset.Value < 0 || offset.Value+2 > int64(len(b.Value)) {
+				if offset.Value < 0 || !inBoundsOffset(offset.Value, 2, int64(len(b.Value))) {
 					return &object.Error{Message: fmt.Sprintf("read_u16 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				var val uint16
@@ -345,7 +473,7 @@ func init() {
 				}
 				b.Mu.Lock()
 				defer b.Mu.Unlock()
-				if offset.Value < 0 || offset.Value+2 > int64(len(b.Value)) {
+				if !inBoundsOffset(offset.Value, 2, int64(len(b.Value))) {
 					return &object.Error{Message: fmt.Sprintf("write_u16 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				if endian == "le" {
@@ -377,7 +505,7 @@ func init() {
 				}
 				b.Mu.RLock()
 				defer b.Mu.RUnlock()
-				if offset.Value < 0 || offset.Value+4 > int64(len(b.Value)) {
+				if !inBoundsOffset(offset.Value, 4, int64(len(b.Value))) {
 					return &object.Error{Message: fmt.Sprintf("read_u32 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				var val uint32
@@ -414,7 +542,7 @@ func init() {
 				}
 				b.Mu.Lock()
 				defer b.Mu.Unlock()
-				if offset.Value < 0 || offset.Value+4 > int64(len(b.Value)) {
+				if !inBoundsOffset(offset.Value, 4, int64(len(b.Value))) {
 					return &object.Error{Message: fmt.Sprintf("write_u32 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				if endian == "le" {
@@ -446,7 +574,7 @@ func init() {
 				}
 				b.Mu.RLock()
 				defer b.Mu.RUnlock()
-				if offset.Value < 0 || offset.Value+8 > int64(len(b.Value)) {
+				if !inBoundsOffset(offset.Value, 8, int64(len(b.Value))) {
 					return &object.Error{Message: fmt.Sprintf("read_u64 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				var val uint64
@@ -483,7 +611,7 @@ func init() {
 				}
 				b.Mu.Lock()
 				defer b.Mu.Unlock()
-				if offset.Value < 0 || offset.Value+8 > int64(len(b.Value)) {
+				if !inBoundsOffset(offset.Value, 8, int64(len(b.Value))) {
 					return &object.Error{Message: fmt.Sprintf("write_u64 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				if endian == "le" {

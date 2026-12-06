@@ -8,26 +8,103 @@ import (
 	"bramandscript/object"
 )
 
-// convertToLayout translates common formatting tokens into Go layout.
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func matchLayoutTokenAt(s string, i int) (tokLen int, goTok string, ok bool) {
+	rem := s[i:]
+	switch {
+	case strings.HasPrefix(rem, "YYYY"), strings.HasPrefix(rem, "yyyy"):
+		return 4, "2006", true
+	case strings.HasPrefix(rem, "SSS"):
+		return 3, "000", true
+	case strings.HasPrefix(rem, "YY"), strings.HasPrefix(rem, "yy"):
+		return 2, "06", true
+	case strings.HasPrefix(rem, "MM"):
+		return 2, "01", true
+	case strings.HasPrefix(rem, "DD"), strings.HasPrefix(rem, "dd"):
+		return 2, "02", true
+	case strings.HasPrefix(rem, "HH"):
+		return 2, "15", true
+	case strings.HasPrefix(rem, "hh"):
+		return 2, "03", true
+	case strings.HasPrefix(rem, "mm"):
+		return 2, "04", true
+	case strings.HasPrefix(rem, "ss"):
+		return 2, "05", true
+	}
+	return 0, "", false
+}
+
+// convertToLayout translates common formatting tokens into Go layout using a
+// longest-token scanner so literal words containing 'a', 'A', or 'Z' (e.g. "at", "Zone", "UTC")
+// are preserved without corruption.
 func convertToLayout(fmtStr string) string {
-	r := strings.NewReplacer(
-		"YYYY", "2006",
-		"yyyy", "2006",
-		"YY", "06",
-		"yy", "06",
-		"MM", "01",
-		"DD", "02",
-		"dd", "02",
-		"HH", "15",
-		"hh", "03",
-		"mm", "04",
-		"ss", "05",
-		"SSS", "000",
-		"a", "pm",
-		"A", "PM",
-		"Z", "Z07:00",
-	)
-	return r.Replace(fmtStr)
+	var sb strings.Builder
+	sb.Grow(len(fmtStr))
+	prevWasToken := false
+	for i := 0; i < len(fmtStr); {
+		if fmtStr[i] == '\'' {
+			// Single-quoted literal escape (e.g. 'at')
+			j := i + 1
+			for j < len(fmtStr) {
+				if fmtStr[j] == '\'' {
+					if j+1 < len(fmtStr) && fmtStr[j+1] == '\'' {
+						sb.WriteByte('\'')
+						j += 2
+						continue
+					}
+					break
+				}
+				sb.WriteByte(fmtStr[j])
+				j++
+			}
+			if j < len(fmtStr) && fmtStr[j] == '\'' {
+				i = j + 1
+			} else {
+				i = j
+			}
+			prevWasToken = false
+			continue
+		}
+
+		if tokLen, goTok, ok := matchLayoutTokenAt(fmtStr, i); ok {
+			sb.WriteString(goTok)
+			i += tokLen
+			prevWasToken = true
+			continue
+		}
+
+		ch := fmtStr[i]
+		if ch == 'a' || ch == 'A' || ch == 'Z' {
+			prevAlpha := i > 0 && isASCIILetter(fmtStr[i-1]) && !prevWasToken
+			nextAlpha := false
+			if i+1 < len(fmtStr) && isASCIILetter(fmtStr[i+1]) {
+				if _, _, nextIsMulti := matchLayoutTokenAt(fmtStr, i+1); !nextIsMulti {
+					nextAlpha = true
+				}
+			}
+			if !prevAlpha && !nextAlpha {
+				switch ch {
+				case 'a':
+					sb.WriteString("pm")
+				case 'A':
+					sb.WriteString("PM")
+				case 'Z':
+					sb.WriteString("Z07:00")
+				}
+				i++
+				prevWasToken = true
+				continue
+			}
+		}
+
+		sb.WriteByte(ch)
+		i++
+		prevWasToken = false
+	}
+	return sb.String()
 }
 
 func timeToHash(t time.Time) *object.Hash {

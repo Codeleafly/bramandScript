@@ -4,15 +4,22 @@
 // Pipeline struct managing sequential and onion-layered middleware execution
 struct MiddlewarePipeline {
     middlewares,
+    mu,
 
     fn use(mw) {
+        mu.lock();
         middlewares = middlewares + [mw];
+        mu.unlock();
     }
 
     fn run(ctx, target_handler) {
+        mu.lock();
+        let snapshot = [] + middlewares;
+        mu.unlock();
+
         let dispatch = fn(idx) {
-            if idx < len(middlewares) {
-                let mw = middlewares[idx];
+            if idx < len(snapshot) {
+                let mw = snapshot[idx];
                 return mw(ctx, fn() {
                         return dispatch(idx + 1);
                 });
@@ -27,7 +34,7 @@ struct MiddlewarePipeline {
 }
 
 let new_pipeline = fn() {
-    return MiddlewarePipeline([]);
+    return MiddlewarePipeline([], mutex());
 };
 
 // Logger middleware: records request method, path, HTTP status, and elapsed duration
@@ -84,6 +91,7 @@ let cors = fn(options) {
 // Rate limiter middleware: enforces client IP request quotas across a time window
 let rate_limit = fn(max_requests, window_secs) {
     let clients = {};
+    let mu = mutex();
     return fn(ctx, next) {
         let ip = "127.0.0.1";
         if ctx.req != null {
@@ -95,6 +103,7 @@ let rate_limit = fn(max_requests, window_secs) {
             }
         }
         let now_sec = time_now();
+        mu.lock();
         let record = clients[ip];
         if record == null || now_sec > record["reset_at"] {
             record = {
@@ -105,18 +114,21 @@ let rate_limit = fn(max_requests, window_secs) {
         } else {
             record["count"] = record["count"] + 1;
         }
+        let cur_count = record["count"];
+        let reset_at = record["reset_at"];
+        mu.unlock();
 
         ctx.set_header("X-RateLimit-Limit", "" + max_requests);
-        let remaining = max_requests - record["count"];
+        let remaining = max_requests - cur_count;
         if remaining < 0 { remaining = 0; }
         ctx.set_header("X-RateLimit-Remaining", "" + remaining);
-        ctx.set_header("X-RateLimit-Reset", "" + record["reset_at"]);
+        ctx.set_header("X-RateLimit-Reset", "" + reset_at);
 
-        if record["count"] > max_requests {
+        if cur_count > max_requests {
             ctx.status(429);
             ctx.send_json({
                     "error": "Too Many Requests",
-                    "message": "Rate limit exceeded. Try again in " + (record["reset_at"] - now_sec) + "s."
+                    "message": "Rate limit exceeded. Try again in " + (reset_at - now_sec) + "s."
             });
             return null;
         }
@@ -143,7 +155,8 @@ let auth_bearer = fn(validator_or_token) {
         }
         let token = parts[1];
         let is_valid = false;
-        if type(validator_or_token) == "FUNCTION" {
+        let vt = type(validator_or_token);
+        if vt == "CLOSURE" || vt == "FUNCTION" || vt == "BUILTIN" {
             is_valid = validator_or_token(token, ctx);
         } else if validator_or_token == token {
             is_valid = true;

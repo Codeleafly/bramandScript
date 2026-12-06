@@ -29,12 +29,14 @@ let strikethrough = fn(text) {
 
 // Strips ANSI escape sequences to compute raw visible cell count
 let strip_ansi = fn(text) {
+    if text == null { return ""; }
+    let s = "" + text;
     let out = "";
     let in_escape = false;
     let i = 0;
-    let l = len(text);
+    let l = len(s);
     while i < l {
-        let ch = text[i];
+        let ch = s[i];
         if ch == "\033" {
             in_escape = true;
             i = i + 1;
@@ -119,12 +121,15 @@ let pad_center = fn(text, width) {
 
 // Truncate visible text to max length with ellipsis
 let truncate = fn(text, max_len, suffix) {
+    if max_len == null || max_len <= 0 {
+        return "";
+    }
     if suffix == null {
         suffix = "...";
     }
     let clean = strip_ansi(text);
     if len(clean) <= max_len {
-        return text;
+        return "" + text;
     }
     let end_idx = max_len - len(suffix);
     if end_idx <= 0 {

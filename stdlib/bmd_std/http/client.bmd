@@ -9,9 +9,9 @@ let starts_with = fn(s, prefix) {
     return slice(s, 0, len(prefix)) == prefix;
 };
 
-// Parse URL into schema, host, port, path, and host_port components
+// Parse URL into schema, host, port, path, and host_port components (supports IPv6 [::1]:port)
 let parse_url = fn(raw_url) {
-    let u = trim(raw_url);
+    let u = trim(str(raw_url));
     let is_https = false;
     let schema = "http";
 
@@ -23,11 +23,11 @@ let parse_url = fn(raw_url) {
         u = slice(u, 7, len(u));
     }
 
-    let slash_idx = -1;
+    let split_idx = -1;
     let i = 0;
     while (i < len(u)) {
-        if (u[i] == "/") {
-            slash_idx = i;
+        if (u[i] == "/" || u[i] == "?") {
+            split_idx = i;
             break;
         }
         i = i + 1;
@@ -35,9 +35,13 @@ let parse_url = fn(raw_url) {
 
     let host_port = u;
     let path = "/";
-    if (slash_idx >= 0) {
-        host_port = slice(u, 0, slash_idx);
-        path = slice(u, slash_idx, len(u));
+    if (split_idx >= 0) {
+        host_port = slice(u, 0, split_idx);
+        if (u[split_idx] == "?") {
+            path = "/" + slice(u, split_idx, len(u));
+        } else {
+            path = slice(u, split_idx, len(u));
+        }
     }
 
     let host = host_port;
@@ -45,20 +49,45 @@ let parse_url = fn(raw_url) {
     if (is_https) { default_port = 443; }
     let port = default_port;
 
-    let colon_idx = -1;
-    i = 0;
-    while (i < len(host_port)) {
-        if (host_port[i] == ":") {
-            colon_idx = i;
-            break;
+    if (len(host_port) > 0 && host_port[0] == "[") {
+        let close_br = -1;
+        i = 1;
+        while (i < len(host_port)) {
+            if (host_port[i] == "]") {
+                close_br = i;
+                break;
+            }
+            i = i + 1;
         }
-        i = i + 1;
-    }
+        if (close_br > 0) {
+            host = slice(host_port, 1, close_br);
+            if (close_br + 1 < len(host_port) && host_port[close_br + 1] == ":") {
+                let port_str = slice(host_port, close_br + 2, len(host_port));
+                let p_num = int(port_str);
+                if (type(p_num) == "INTEGER") {
+                    port = p_num;
+                }
+            }
+        }
+    } else {
+        let colon_idx = -1;
+        i = 0;
+        while (i < len(host_port)) {
+            if (host_port[i] == ":") {
+                colon_idx = i;
+                break;
+            }
+            i = i + 1;
+        }
 
-    if (colon_idx >= 0) {
-        host = slice(host_port, 0, colon_idx);
-        let port_str = slice(host_port, colon_idx + 1, len(host_port));
-        port = int(port_str);
+        if (colon_idx >= 0) {
+            host = slice(host_port, 0, colon_idx);
+            let port_str = slice(host_port, colon_idx + 1, len(host_port));
+            let p_num = int(port_str);
+            if (type(p_num) == "INTEGER") {
+                port = p_num;
+            }
+        }
     }
 
     return {
@@ -158,7 +187,11 @@ let request = fn(opts) {
     }
 
     // Connect to target host and port
-    let target_addr = parsed_url["host"] + ":" + str(parsed_url["port"]);
+    let dial_host = parsed_url["host"];
+    if (contains(dial_host, ":") && !starts_with(dial_host, "[")) {
+        dial_host = "[" + dial_host + "]";
+    }
+    let target_addr = dial_host + ":" + str(parsed_url["port"]);
     let conn = null;
 
     if (parsed_url["is_https"]) {
@@ -177,9 +210,12 @@ let request = fn(opts) {
             "status_text": "Connection Failed: " + str(conn),
             "headers": {},
             "body": "",
-            "json": fn() { return null; }
+            "json": fn() { return null; },
+            "text": fn() { return ""; }
         };
     }
+
+    defer tcp_close(conn);
 
     // Format RFC 7230 request
     let wire_req = parser.format_request({
@@ -192,26 +228,83 @@ let request = fn(opts) {
     tcp_set_timeout(conn, timeout_ms);
     let write_res = tcp_write(conn, wire_req);
     if (type(write_res) == "ERROR") {
-        tcp_close(conn);
         return {
             "status": 0,
             "status_text": "Write Failed: " + str(write_res),
             "headers": {},
             "body": "",
-            "json": fn() { return null; }
+            "json": fn() { return null; },
+            "text": fn() { return ""; }
         };
     }
 
-    // Read full response until EOF or Content-Length satisfied
+    // Read full response with bounded header size, byte-accurate Content-Length, and chunked awareness
+    let MAX_HDR_BYTES = 65536;
     let raw_resp = "";
+    let expected_len = -1;
+    let is_chunked = false;
+    let header_parsed = false;
+
     while (true) {
         let chunk = tcp_read(conn, 4096);
         if (chunk == null || type(chunk) == "ERROR" || len(chunk) == 0) {
             break;
         }
         raw_resp = raw_resp + chunk;
+
+        if (!header_parsed) {
+            if (contains(raw_resp, "\r\n\r\n") || contains(raw_resp, "\n\n")) {
+                header_parsed = true;
+                let split_res = parser.find_header_split(raw_resp);
+                if (len(bytes(split_res[0])) > MAX_HDR_BYTES) {
+                    return {
+                        "status": 0,
+                        "status_text": "Response Headers Too Large",
+                        "headers": {},
+                        "body": "",
+                        "json": fn() { return null; },
+                        "text": fn() { return ""; }
+                    };
+                }
+                let hdr_chk = parser.parse_response(split_res[0] + "\r\n\r\n");
+                if (hdr_chk != null) {
+                    let te = hdr_chk["headers"]["transfer-encoding"];
+                    if (te != null && contains(to_lower(te), "chunked")) {
+                        is_chunked = true;
+                    } else if (hdr_chk["headers"]["content-length"] != null) {
+                        let cl = int(trim(hdr_chk["headers"]["content-length"]));
+                        if (type(cl) == "INTEGER" && cl >= 0) {
+                            expected_len = cl;
+                        }
+                    }
+                }
+            } else if (len(bytes(raw_resp)) > MAX_HDR_BYTES) {
+                return {
+                    "status": 0,
+                    "status_text": "Response Headers Too Large",
+                    "headers": {},
+                    "body": "",
+                    "json": fn() { return null; },
+                    "text": fn() { return ""; }
+                };
+            }
+        }
+
+        if (header_parsed) {
+            if (is_chunked) {
+                let split_res = parser.find_header_split(raw_resp);
+                let chunk_st = parser.decode_chunked_with_status(split_res[1]);
+                if (chunk_st["complete"]) {
+                    break;
+                }
+            } else if (expected_len >= 0) {
+                let split_res = parser.find_header_split(raw_resp);
+                if (len(bytes(split_res[1])) >= expected_len) {
+                    break;
+                }
+            }
+        }
     }
-    tcp_close(conn);
 
     let parsed_resp = parser.parse_response(raw_resp);
     if (parsed_resp == null) {
@@ -220,22 +313,29 @@ let request = fn(opts) {
             "status_text": "Malformed Response",
             "headers": {},
             "body": raw_resp,
-            "json": fn() { return null; }
+            "json": fn() { return null; },
+            "text": fn() { return raw_resp; }
         };
     }
+
+    let resp_body = parsed_resp["body"];
+    let resp_headers = parsed_resp["headers"];
 
     return {
         "status": parsed_resp["status"],
         "status_text": parsed_resp["status_text"],
-        "headers": parsed_resp["headers"],
-        "body": parsed_resp["body"],
+        "headers": resp_headers,
+        "body": resp_body,
         "version": parsed_resp["version"],
         "json": fn() {
-            if (len(parsed_resp["body"]) == 0) { return null; }
-            return json_parse(parsed_resp["body"]);
+            if (len(resp_body) == 0) { return null; }
+            return json_parse(resp_body);
         },
         "text": fn() {
-            return parsed_resp["body"];
+            return resp_body;
+        },
+        "header": fn(name) {
+            return resp_headers[to_lower(name)];
         }
     };
 };

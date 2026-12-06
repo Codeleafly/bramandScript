@@ -177,6 +177,10 @@ func (inst *Installer) installLocalDirectory(dirPath string, explicitVer string)
 		version = explicitVer
 	}
 
+	if strings.Contains(pkgName, "..") || strings.Contains(pkgName, "\\") || filepath.IsAbs(pkgName) ||
+		strings.Contains(version, "..") || strings.Contains(version, "/") || strings.Contains(version, "\\") {
+		return nil, fmt.Errorf("invalid package name or version '%s@%s': invalid path characters", pkgName, version)
+	}
 	targetDir := ""
 	if strings.Contains(pkgName, "/") {
 		targetDir = filepath.Join(GetRegistryDir(inst.BaseDir), pkgName, version)
@@ -184,6 +188,9 @@ func (inst *Installer) installLocalDirectory(dirPath string, explicitVer string)
 		targetDir = RegistryLocalPath(pkgName, inst.BaseDir)
 	} else {
 		targetDir = filepath.Join(GetRegistryDir(inst.BaseDir), "local", pkgName, version)
+	}
+	if !isSafeRelativeUnder(GetRegistryDir(inst.BaseDir), targetDir) {
+		return nil, fmt.Errorf("invalid package name or version '%s@%s': escapes registry directory", pkgName, version)
 	}
 
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
@@ -249,6 +256,10 @@ func (inst *Installer) installLocalNamespace(target string, explicitVer string) 
 	if explicitVer != "" {
 		version = explicitVer
 	}
+	if strings.Contains(pkgName, "..") || strings.Contains(pkgName, "/") || strings.Contains(pkgName, "\\") ||
+		strings.Contains(version, "..") || strings.Contains(version, "/") || strings.Contains(version, "\\") {
+		return nil, fmt.Errorf("invalid local package target '%s'", target)
+	}
 
 	// First, check if a local directory exists with that name in cwd
 	if fi, err := os.Stat(pkgName); err == nil && fi.IsDir() {
@@ -310,6 +321,11 @@ func (inst *Installer) installGitHub(target string, explicitVer string) (*Instal
 	}
 	if ver == "" {
 		ver = "main"
+	}
+	if user == "" || user == "." || user == ".." || strings.Contains(user, "..") ||
+		project == "" || project == "." || project == ".." || strings.Contains(project, "..") ||
+		ver == "." || ver == ".." || strings.Contains(ver, "..") || strings.Contains(ver, "/") || strings.Contains(ver, "\\") {
+		return nil, fmt.Errorf("invalid github repository target: '%s'", target)
 	}
 
 	tarballName := fmt.Sprintf("github.com_%s_%s_%s.tar.gz", user, project, ver)
@@ -429,6 +445,10 @@ func (inst *Installer) installRemoteOrCDN(target string, explicitVer string) (*I
 		if len(parts) >= 2 {
 			domainHash := parts[0]
 			version := parts[1]
+			if domainHash == "" || domainHash == "." || domainHash == ".." || strings.Contains(domainHash, "..") ||
+				version == "" || version == "." || version == ".." || strings.Contains(version, "..") || strings.Contains(version, "\\") {
+				return nil, fmt.Errorf("invalid cdn target '%s'", target)
+			}
 			regDir := RegistryCdnPath(domainHash, version, inst.BaseDir)
 			if fi, err := os.Stat(regDir); err == nil && fi.IsDir() {
 				var m *Manifest

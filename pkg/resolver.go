@@ -224,8 +224,20 @@ func FindLatestVersion(dir string) (string, error) {
 func ResolveRegistryPackage(importPath string, baseDir ...string) (string, error) {
 	registryDir := GetRegistryDir(baseDir...)
 
+	if strings.ContainsRune(importPath, 0) || strings.HasPrefix(importPath, "/") || strings.HasPrefix(importPath, "\\") || filepath.IsAbs(importPath) {
+		return "", fmt.Errorf("invalid registry package path '%s'", importPath)
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(importPath, "\\", "/"), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid registry package path '%s': path traversal not allowed", importPath)
+		}
+	}
+
 	// Normalize import path
 	normPath := filepath.Clean(importPath)
+	if normPath == "." || normPath == ".." || strings.HasPrefix(normPath, "..") {
+		return "", fmt.Errorf("invalid registry package path '%s'", importPath)
+	}
 
 	candidatePkgDirs := []string{}
 

@@ -24,24 +24,66 @@ type Permissions struct {
 	AllowRead  bool
 }
 
-var globalPermissions = &Permissions{
-	AllowRead: true, // Read allowed by default unless restricted
+var (
+	permsMu                         sync.RWMutex
+	permissionsExplicitlyConfigured bool
+	globalPermissions               = &Permissions{
+		AllowRead: true, // Read allowed by default unless restricted
+	}
+)
+
+func (p *Permissions) clone() *Permissions {
+	if p == nil {
+		return &Permissions{AllowRead: true}
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return &Permissions{
+		AllowAll:   p.AllowAll,
+		AllowRun:   p.AllowRun,
+		AllowWrite: p.AllowWrite,
+		AllowNet:   p.AllowNet,
+		AllowRead:  p.AllowRead,
+	}
 }
 
 func GetPermissions() *Permissions {
-	return globalPermissions
+	permsMu.RLock()
+	p := globalPermissions
+	permsMu.RUnlock()
+	return p
 }
 
 func SetPermissions(p *Permissions) {
 	if p != nil {
+		permsMu.Lock()
 		globalPermissions = p
+		permissionsExplicitlyConfigured = true
+		permsMu.Unlock()
 	}
 }
 
 func ResetPermissions() {
+	permsMu.Lock()
 	globalPermissions = &Permissions{
 		AllowRead: true,
 	}
+	permissionsExplicitlyConfigured = false
+	permsMu.Unlock()
+}
+
+func ClonePermissions() *Permissions {
+	permsMu.RLock()
+	p := globalPermissions
+	permsMu.RUnlock()
+	return p.clone()
+}
+
+func isPermissionsExplicitlyConfigured() bool {
+	permsMu.RLock()
+	explicit := permissionsExplicitlyConfigured
+	permsMu.RUnlock()
+	return explicit
 }
 
 func isTestMode() bool {
@@ -51,43 +93,78 @@ func isTestMode() bool {
 	return flag.Lookup("test.v") != nil
 }
 
-func CheckPermission(perm PermissionType) error {
-	// First check package supply-chain contracts on the active VM (enforced strictly in all modes)
-	if active := GetActiveVM(); active != nil {
-		if err := active.checkPackageContracts(perm); err != nil {
-			return err
-		}
-	}
-
-	globalPermissions.mu.RLock()
-	defer globalPermissions.mu.RUnlock()
-
-	// In test runner mode or go test, all permissions are granted
-	if isTestMode() {
+func checkPermsStruct(p *Permissions, perm PermissionType, explicit bool) error {
+	// Test mode only grants default permissions when permissions have NOT been explicitly configured.
+	if !explicit && isTestMode() {
 		return nil
 	}
 
-	if globalPermissions.AllowAll {
+	if p == nil {
+		p = &Permissions{AllowRead: true}
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if p.AllowAll {
 		return nil
 	}
 
 	switch perm {
 	case PermRun:
-		if !globalPermissions.AllowRun {
+		if !p.AllowRun {
 			return fmt.Errorf("PermissionDenied: execution of external processes requires '--allow-run' or '--allow-all'")
 		}
 	case PermWrite:
-		if !globalPermissions.AllowWrite {
+		if !p.AllowWrite {
 			return fmt.Errorf("PermissionDenied: file system write access requires '--allow-write' or '--allow-all'")
 		}
 	case PermNet:
-		if !globalPermissions.AllowNet {
+		if !p.AllowNet {
 			return fmt.Errorf("PermissionDenied: network listen access requires '--allow-net' or '--allow-all'")
 		}
 	case PermRead:
-		if !globalPermissions.AllowRead {
+		if !p.AllowRead {
 			return fmt.Errorf("PermissionDenied: file system read access requires '--allow-read' or '--allow-all'")
 		}
 	}
 	return nil
+}
+
+func (vm *VM) CheckPermission(perm PermissionType) error {
+	if vm != nil {
+		// First check package supply-chain contracts on this VM (enforced strictly in all modes).
+		if err := vm.checkPackageContracts(perm); err != nil {
+			return err
+		}
+		if vm.perms != nil {
+			return checkPermsStruct(vm.perms, perm, vm.permsExplicit)
+		}
+	}
+
+	if active := GetActiveVM(); active != nil && active != vm {
+		if err := active.checkPackageContracts(perm); err != nil {
+			return err
+		}
+	}
+
+	permsMu.RLock()
+	explicit := permissionsExplicitlyConfigured
+	p := globalPermissions
+	permsMu.RUnlock()
+
+	return checkPermsStruct(p, perm, explicit)
+}
+
+func CheckPermission(perm PermissionType) error {
+	if active := GetActiveVM(); active != nil {
+		return active.CheckPermission(perm)
+	}
+
+	permsMu.RLock()
+	explicit := permissionsExplicitlyConfigured
+	p := globalPermissions
+	permsMu.RUnlock()
+
+	return checkPermsStruct(p, perm, explicit)
 }
