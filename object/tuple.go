@@ -35,9 +35,30 @@ func NewTuple(elements ...Object) *Tuple {
 }
 
 func (t *Tuple) HashKey() HashKey {
+	if t == nil {
+		return HashKey{Type: TUPLE_OBJ, Value: 0}
+	}
+	return t.hashKeyDepth(make(map[any]bool), 0)
+}
+
+func (t *Tuple) hashKeyDepth(visited map[any]bool, depth int) HashKey {
 	var h uint64 = 14695981039346656037
+	if t == nil || depth >= maxHashKeyDepth || visited[t] {
+		return HashKey{Type: TUPLE_OBJ, Value: h}
+	}
+	visited[t] = true
+	defer delete(visited, t)
+
 	for _, el := range t.Elements {
-		if hashable, ok := el.(Hashable); ok {
+		if subHash, ok := el.(*Hash); ok {
+			hk := subHash.hashKeyDepth(visited, depth+1)
+			h ^= hk.Value
+			h *= 1099511628211
+		} else if subTup, ok := el.(*Tuple); ok {
+			hk := subTup.hashKeyDepth(visited, depth+1)
+			h ^= hk.Value
+			h *= 1099511628211
+		} else if hashable, ok := el.(Hashable); ok {
 			hk := hashable.HashKey()
 			h ^= hk.Value
 			h *= 1099511628211

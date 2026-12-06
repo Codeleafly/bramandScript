@@ -147,7 +147,9 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 		case "unlock":
 			return true, vm.push(&object.Builtin{
 				Fn: func(args ...object.Object) object.Object {
-					mtx.Unlock()
+					if !mtx.TryUnlock() {
+						return &object.Error{Message: "unlock of unlocked mutex"}
+					}
 					return Null
 				},
 			})
@@ -644,6 +646,9 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 		case "to_int":
 			return true, vm.push(&object.Builtin{
 				Fn: func(args ...object.Object) object.Object {
+					if math.IsNaN(fv) || math.IsInf(fv, 0) || fv < float64(math.MinInt64) || fv >= 9223372036854775808.0 {
+						return &object.Error{Message: fmt.Sprintf("cannot convert %v to integer", fv)}
+					}
 					return &object.Integer{Value: int64(fv)}
 				},
 			})
@@ -778,6 +783,9 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 
 	case left.Type() == object.BIG_FLOAT_OBJ && index.Type() == object.STRING_OBJ:
 		bf := left.(*object.BigFloat)
+		if bf.Value == nil {
+			return true, fmt.Errorf("nil BigFloat value")
+		}
 		prop := index.(*object.String).Value
 		switch prop {
 		case "add":
@@ -788,7 +796,10 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 					}
 					o, ok := toBigFloat(args[0])
 					if !ok {
-						return &object.Error{Message: "argument to BigFloat.add must be number or BigFloat"}
+						return &object.Error{Message: "argument to BigFloat.add must be finite/valid number or BigFloat"}
+					}
+					if bf.Value.IsInf() && o.IsInf() && bf.Value.Sign() != o.Sign() {
+						return &object.Error{Message: "indeterminate Inf + (-Inf) in BigFloat.add"}
 					}
 					return bf.Add(&object.BigFloat{Value: o})
 				},
@@ -801,7 +812,10 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 					}
 					o, ok := toBigFloat(args[0])
 					if !ok {
-						return &object.Error{Message: "argument to BigFloat.sub must be number or BigFloat"}
+						return &object.Error{Message: "argument to BigFloat.sub must be finite/valid number or BigFloat"}
+					}
+					if bf.Value.IsInf() && o.IsInf() && bf.Value.Sign() == o.Sign() {
+						return &object.Error{Message: "indeterminate Inf - Inf in BigFloat.sub"}
 					}
 					return bf.Sub(&object.BigFloat{Value: o})
 				},
@@ -814,7 +828,10 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 					}
 					o, ok := toBigFloat(args[0])
 					if !ok {
-						return &object.Error{Message: "argument to BigFloat.mul must be number or BigFloat"}
+						return &object.Error{Message: "argument to BigFloat.mul must be finite/valid number or BigFloat"}
+					}
+					if (bf.Value.IsInf() && o.Sign() == 0) || (o.IsInf() && bf.Value.Sign() == 0) {
+						return &object.Error{Message: "indeterminate Inf * 0 in BigFloat.mul"}
 					}
 					return bf.Mul(&object.BigFloat{Value: o})
 				},
@@ -827,7 +844,7 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 					}
 					o, ok := toBigFloat(args[0])
 					if !ok {
-						return &object.Error{Message: "argument to BigFloat.div must be number or BigFloat"}
+						return &object.Error{Message: "argument to BigFloat.div must be finite/valid number or BigFloat"}
 					}
 					res, err := bf.Div(&object.BigFloat{Value: o})
 					if err != nil {
@@ -838,7 +855,12 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 			})
 		case "sqrt":
 			return true, vm.push(&object.Builtin{
-				Fn: func(args ...object.Object) object.Object {
+				Fn: func(args ...object.Object) (out object.Object) {
+					defer func() {
+						if r := recover(); r != nil {
+							out = &object.Error{Message: fmt.Sprintf("BigFloat.sqrt error: %v", r)}
+						}
+					}()
 					res, err := bf.Sqrt()
 					if err != nil {
 						return &object.Error{Message: err.Error()}
@@ -848,14 +870,19 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 			})
 		case "cmp":
 			return true, vm.push(&object.Builtin{
-				Fn: func(args ...object.Object) object.Object {
+				Fn: func(args ...object.Object) (out object.Object) {
 					if len(args) != 1 {
 						return &object.Error{Message: "cmp requires 1 argument"}
 					}
 					o, ok := toBigFloat(args[0])
 					if !ok {
-						return &object.Error{Message: "argument to BigFloat.cmp must be number or BigFloat"}
+						return &object.Error{Message: "argument to BigFloat.cmp must be valid number or BigFloat"}
 					}
+					defer func() {
+						if r := recover(); r != nil {
+							out = &object.Error{Message: fmt.Sprintf("BigFloat.cmp error: %v", r)}
+						}
+					}()
 					return &object.Integer{Value: int64(bf.Cmp(&object.BigFloat{Value: o}))}
 				},
 			})
@@ -876,9 +903,11 @@ func (vm *VM) executeMathAndConcurrencyMethod(left object.Object, index object.O
 				Fn: func(args ...object.Object) object.Object {
 					prec := -1
 					if len(args) > 0 {
-						if intObj, ok := args[0].(*object.Integer); ok {
-							prec = int(intObj.Value)
+						intObj, ok := args[0].(*object.Integer)
+						if !ok || intObj.Value <= 0 || intObj.Value > (1<<20) {
+							return &object.Error{Message: "BigFloat.str precision must be an integer between 1 and 1048576"}
 						}
+						prec = int(intObj.Value)
 					}
 					return &object.String{Value: bf.Value.Text('g', prec)}
 				},

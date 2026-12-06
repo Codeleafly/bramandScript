@@ -9,6 +9,7 @@ let new = fn(options = null) {
     let failure_threshold = 5;
     let reset_timeout = 3000; // ms
     let half_open_success_threshold = 1;
+    let half_open_max_calls = 1;
     let default_fallback = null;
 
     if options != null {
@@ -21,15 +22,24 @@ let new = fn(options = null) {
         if options["half_open_success_threshold"] != null {
             half_open_success_threshold = options["half_open_success_threshold"];
         }
+        if options["half_open_max_calls"] != null {
+            half_open_max_calls = options["half_open_max_calls"];
+        }
         if options["fallback"] != null {
             default_fallback = options["fallback"];
         }
     }
 
+    if failure_threshold < 1 { failure_threshold = 1; }
+    if reset_timeout < 0 { reset_timeout = 0; }
+    if half_open_success_threshold < 1 { half_open_success_threshold = 1; }
+    if half_open_max_calls < 1 { half_open_max_calls = 1; }
+
     let mu = mutex();
     let current_state = STATE_CLOSED;
     let consecutive_failures = 0;
     let half_open_successes = 0;
+    let half_open_in_flight = 0;
     let last_failure_time = 0;
     let total_calls = 0;
     let total_successes = 0;
@@ -46,6 +56,7 @@ let new = fn(options = null) {
             if elapsed >= reset_timeout {
                 current_state = STATE_HALF_OPEN;
                 half_open_successes = 0;
+                half_open_in_flight = 0;
             }
         }
         return current_state;
@@ -55,6 +66,7 @@ let new = fn(options = null) {
         mu.lock();
         defer mu.unlock();
         current_state = STATE_OPEN;
+        half_open_in_flight = 0;
         last_failure_time = time_ms();
         trip_count += 1;
     };
@@ -65,48 +77,71 @@ let new = fn(options = null) {
         current_state = STATE_CLOSED;
         consecutive_failures = 0;
         half_open_successes = 0;
+        half_open_in_flight = 0;
     };
 
-    let execute = fn(operation, override_fallback = null) {
-        let active_state = get_state();
-
-        if active_state == STATE_OPEN {
-            let fb = override_fallback;
-            if fb == null {
-                fb = default_fallback;
-            }
-            if fb != null {
-                if type(fb) == "FUNCTION" || type(fb) == "CLOSURE" {
-                    return {
-                        "ok": true,
-                        "fallback_used": true,
-                        "result": fb(),
-                        "error": null,
-                        "circuit_open": true,
-                        "state": STATE_OPEN
-                    };
-                }
+    let run_fallback = fn(override_fallback, block_state, block_err) {
+        let fb = override_fallback;
+        if fb == null {
+            fb = default_fallback;
+        }
+        if fb != null {
+            let fbt = type(fb);
+            if fbt == "CLOSURE" || fbt == "FUNCTION" || fbt == "BUILTIN" {
                 return {
                     "ok": true,
                     "fallback_used": true,
-                    "result": fb,
+                    "result": fb(),
                     "error": null,
                     "circuit_open": true,
-                    "state": STATE_OPEN
+                    "state": block_state
                 };
             }
-
             return {
-                "ok": false,
-                "fallback_used": false,
-                "result": null,
-                "error": "circuit breaker is OPEN: downstream call blocked",
+                "ok": true,
+                "fallback_used": true,
+                "result": fb,
+                "error": null,
                 "circuit_open": true,
-                "state": STATE_OPEN
+                "state": block_state
             };
         }
 
+        return {
+            "ok": false,
+            "fallback_used": false,
+            "result": null,
+            "error": block_err,
+            "circuit_open": true,
+            "state": block_state
+        };
+    };
+
+    let execute = fn(operation, override_fallback = null) {
         mu.lock();
+        if current_state == STATE_OPEN {
+            let now = time_ms();
+            let elapsed = now - last_failure_time;
+            if elapsed >= reset_timeout {
+                current_state = STATE_HALF_OPEN;
+                half_open_successes = 0;
+                half_open_in_flight = 0;
+            } else {
+                mu.unlock();
+                return run_fallback(override_fallback, STATE_OPEN, "circuit breaker is OPEN: downstream call blocked");
+            }
+        }
+
+        let is_half_open_probe = false;
+        if current_state == STATE_HALF_OPEN {
+            if half_open_in_flight >= half_open_max_calls {
+                mu.unlock();
+                return run_fallback(override_fallback, STATE_HALF_OPEN, "circuit breaker is HALF_OPEN: probe limit reached");
+            }
+            half_open_in_flight += 1;
+            is_half_open_probe = true;
+        }
+
         total_calls += 1;
         mu.unlock();
 
@@ -125,6 +160,10 @@ let new = fn(options = null) {
         mu.lock();
         defer mu.unlock();
 
+        if is_half_open_probe && half_open_in_flight > 0 {
+            half_open_in_flight -= 1;
+        }
+
         if succeeded {
             total_successes += 1;
             consecutive_failures = 0;
@@ -133,6 +172,7 @@ let new = fn(options = null) {
                 half_open_successes += 1;
                 if half_open_successes >= half_open_success_threshold {
                     current_state = STATE_CLOSED;
+                    half_open_in_flight = 0;
                 }
             }
 
@@ -151,6 +191,7 @@ let new = fn(options = null) {
 
             if current_state == STATE_HALF_OPEN || consecutive_failures >= failure_threshold {
                 current_state = STATE_OPEN;
+                half_open_in_flight = 0;
                 trip_count += 1;
             }
 

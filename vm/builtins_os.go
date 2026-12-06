@@ -32,142 +32,140 @@ func extractProcess(arg object.Object) (*object.Process, error) {
 }
 
 func init() {
-	RegisterBuiltin("proc_spawn", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			if err := CheckPermission(PermRun); err != nil {
-				return &object.Error{Message: err.Error(), Fatal: true}
-			}
-			if len(args) < 1 {
-				return &object.Error{Message: "proc_spawn requires at least 1 argument (cmd)"}
-			}
+	RegisterBuiltin("proc_spawn", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		if err := vmCheckPermission(vmCtx, PermRun); err != nil {
+			return &object.Error{Message: err.Error(), Fatal: true}
+		}
+		if len(args) < 1 {
+			return &object.Error{Message: "proc_spawn requires at least 1 argument (cmd)"}
+		}
 
-			cmdStr := args[0].Inspect()
-			if s, ok := args[0].(*object.String); ok {
-				cmdStr = s.Value
-			}
+		cmdStr := args[0].Inspect()
+		if s, ok := args[0].(*object.String); ok {
+			cmdStr = s.Value
+		}
 
-			var cmdArgs []string
-			if len(args) >= 2 {
-				switch a := args[1].(type) {
-				case *object.Array:
-					a.Mu.RLock()
-					for _, el := range a.Elements {
-						if s, ok := el.(*object.String); ok {
-							cmdArgs = append(cmdArgs, s.Value)
-						} else {
-							cmdArgs = append(cmdArgs, el.Inspect())
-						}
+		var cmdArgs []string
+		if len(args) >= 2 {
+			switch a := args[1].(type) {
+			case *object.Array:
+				a.Mu.RLock()
+				for _, el := range a.Elements {
+					if s, ok := el.(*object.String); ok {
+						cmdArgs = append(cmdArgs, s.Value)
+					} else {
+						cmdArgs = append(cmdArgs, el.Inspect())
 					}
-					a.Mu.RUnlock()
-				case *object.String:
-					cmdArgs = append(cmdArgs, a.Value)
-				case *object.Null:
-					// empty args
-				default:
-					cmdArgs = append(cmdArgs, a.Inspect())
 				}
+				a.Mu.RUnlock()
+			case *object.String:
+				cmdArgs = append(cmdArgs, a.Value)
+			case *object.Null:
+				// empty args
+			default:
+				cmdArgs = append(cmdArgs, a.Inspect())
 			}
+		}
 
-			if len(cmdArgs) == 0 && strings.Contains(cmdStr, " ") {
-				parts := strings.Fields(cmdStr)
-				if len(parts) > 0 {
-					cmdStr = parts[0]
-					cmdArgs = parts[1:]
-				}
+		if len(cmdArgs) == 0 && strings.Contains(cmdStr, " ") {
+			parts := strings.Fields(cmdStr)
+			if len(parts) > 0 {
+				cmdStr = parts[0]
+				cmdArgs = parts[1:]
 			}
+		}
 
-			cwd := ""
-			var customEnv []string
-			if len(args) >= 3 {
-				if opts, ok := args[2].(*object.Hash); ok {
-					opts.Mu.RLock()
-					// Check cwd
-					kCwd := (&object.String{Value: "cwd"}).HashKey()
-					if p, found := opts.Pairs[kCwd]; found {
-						if s, ok := p.Value.(*object.String); ok {
-							cwd = s.Value
-						} else {
-							cwd = p.Value.Inspect()
-						}
+		cwd := ""
+		var customEnv []string
+		if len(args) >= 3 {
+			if opts, ok := args[2].(*object.Hash); ok {
+				opts.Mu.RLock()
+				// Check cwd
+				kCwd := (&object.String{Value: "cwd"}).HashKey()
+				if p, found := opts.Pairs[kCwd]; found {
+					if s, ok := p.Value.(*object.String); ok {
+						cwd = s.Value
+					} else {
+						cwd = p.Value.Inspect()
 					}
+				}
 
-					// Check env
-					kEnv := (&object.String{Value: "env"}).HashKey()
-					if p, found := opts.Pairs[kEnv]; found {
-						if envHash, ok := p.Value.(*object.Hash); ok {
-							envHash.Mu.RLock()
-							envMap := make(map[string]string)
-							for _, e := range os.Environ() {
-								parts := strings.SplitN(e, "=", 2)
-								if len(parts) == 2 {
-									envMap[parts[0]] = parts[1]
-								}
-							}
-							for _, ep := range envHash.Pairs {
-								ek := ep.Key.Inspect()
-								if s, ok := ep.Key.(*object.String); ok {
-									ek = s.Value
-								}
-								ev := ep.Value.Inspect()
-								if s, ok := ep.Value.(*object.String); ok {
-									ev = s.Value
-								}
-								envMap[ek] = ev
-							}
-							envHash.Mu.RUnlock()
-
-							for k, v := range envMap {
-								customEnv = append(customEnv, k+"="+v)
+				// Check env
+				kEnv := (&object.String{Value: "env"}).HashKey()
+				if p, found := opts.Pairs[kEnv]; found {
+					if envHash, ok := p.Value.(*object.Hash); ok {
+						envHash.Mu.RLock()
+						envMap := make(map[string]string)
+						for _, e := range os.Environ() {
+							parts := strings.SplitN(e, "=", 2)
+							if len(parts) == 2 {
+								envMap[parts[0]] = parts[1]
 							}
 						}
+						for _, ep := range envHash.Pairs {
+							ek := ep.Key.Inspect()
+							if s, ok := ep.Key.(*object.String); ok {
+								ek = s.Value
+							}
+							ev := ep.Value.Inspect()
+							if s, ok := ep.Value.(*object.String); ok {
+								ev = s.Value
+							}
+							envMap[ek] = ev
+						}
+						envHash.Mu.RUnlock()
+
+						for k, v := range envMap {
+							customEnv = append(customEnv, k+"="+v)
+						}
 					}
-					opts.Mu.RUnlock()
 				}
+				opts.Mu.RUnlock()
 			}
+		}
 
-			cmd := exec.Command(cmdStr, cmdArgs...)
-			if cwd != "" {
-				cmd.Dir = cwd
-			}
-			if len(customEnv) > 0 {
-				cmd.Env = customEnv
-			}
+		cmd := exec.Command(cmdStr, cmdArgs...)
+		if cwd != "" {
+			cmd.Dir = cwd
+		}
+		if len(customEnv) > 0 {
+			cmd.Env = customEnv
+		}
 
-			stdinPipe, err := cmd.StdinPipe()
-			if err != nil {
-				return &object.Error{Message: fmt.Sprintf("proc_spawn stdin pipe failed: %s", err)}
-			}
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			return &object.Error{Message: fmt.Sprintf("proc_spawn stdin pipe failed: %s", err)}
+		}
 
-			stdoutPipe, err := cmd.StdoutPipe()
-			if err != nil {
-				_ = stdinPipe.Close()
-				return &object.Error{Message: fmt.Sprintf("proc_spawn stdout pipe failed: %s", err)}
-			}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdinPipe.Close()
+			return &object.Error{Message: fmt.Sprintf("proc_spawn stdout pipe failed: %s", err)}
+		}
 
-			stderrPipe, err := cmd.StderrPipe()
-			if err != nil {
-				_ = stdinPipe.Close()
-				_ = stdoutPipe.Close()
-				return &object.Error{Message: fmt.Sprintf("proc_spawn stderr pipe failed: %s", err)}
-			}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			_ = stdinPipe.Close()
+			_ = stdoutPipe.Close()
+			return &object.Error{Message: fmt.Sprintf("proc_spawn stderr pipe failed: %s", err)}
+		}
 
-			err = cmd.Start()
-			if err != nil {
-				_ = stdinPipe.Close()
-				_ = stdoutPipe.Close()
-				_ = stderrPipe.Close()
-				return &object.Error{Message: fmt.Sprintf("proc_spawn failed: %s", err)}
-			}
+		err = cmd.Start()
+		if err != nil {
+			_ = stdinPipe.Close()
+			_ = stdoutPipe.Close()
+			_ = stderrPipe.Close()
+			return &object.Error{Message: fmt.Sprintf("proc_spawn failed: %s", err)}
+		}
 
-			return &object.Process{
-				Cmd:    cmd,
-				Stdin:  stdinPipe,
-				Stdout: stdoutPipe,
-				Stderr: stderrPipe,
-				PID:    cmd.Process.Pid,
-			}
-		},
-	})
+		return &object.Process{
+			Cmd:    cmd,
+			Stdin:  stdinPipe,
+			Stdout: stdoutPipe,
+			Stderr: stderrPipe,
+			PID:    cmd.Process.Pid,
+		}
+	}))
 
 	RegisterBuiltin("proc_stdin_write", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
@@ -421,70 +419,64 @@ func init() {
 		},
 	})
 
-	RegisterBuiltin("os_env_all", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			if err := CheckPermission(PermRead); err != nil {
-				return &object.Error{Message: err.Error(), Fatal: true}
+	RegisterBuiltin("os_env_all", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		if err := vmCheckPermission(vmCtx, PermRead); err != nil {
+			return &object.Error{Message: err.Error(), Fatal: true}
+		}
+		pairs := make(map[object.HashKey]object.HashPair)
+		for _, envStr := range os.Environ() {
+			parts := strings.SplitN(envStr, "=", 2)
+			key := &object.String{Value: parts[0]}
+			val := ""
+			if len(parts) == 2 {
+				val = parts[1]
 			}
-			pairs := make(map[object.HashKey]object.HashPair)
-			for _, envStr := range os.Environ() {
-				parts := strings.SplitN(envStr, "=", 2)
-				key := &object.String{Value: parts[0]}
-				val := ""
-				if len(parts) == 2 {
-					val = parts[1]
-				}
-				pairs[key.HashKey()] = object.HashPair{Key: key, Value: &object.String{Value: val}}
-			}
-			return &object.Hash{Pairs: pairs}
-		},
-	})
+			pairs[key.HashKey()] = object.HashPair{Key: key, Value: &object.String{Value: val}}
+		}
+		return &object.Hash{Pairs: pairs}
+	}))
 
-	RegisterBuiltin("os_get_env", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			if err := CheckPermission(PermRead); err != nil {
-				return &object.Error{Message: err.Error(), Fatal: true}
+	RegisterBuiltin("os_get_env", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		if err := vmCheckPermission(vmCtx, PermRead); err != nil {
+			return &object.Error{Message: err.Error(), Fatal: true}
+		}
+		if len(args) < 1 {
+			return &object.Error{Message: "os_get_env requires at least 1 argument (key)"}
+		}
+		key := args[0].Inspect()
+		if s, ok := args[0].(*object.String); ok {
+			key = s.Value
+		}
+		val, ok := os.LookupEnv(key)
+		if !ok {
+			if len(args) >= 2 {
+				return args[1]
 			}
-			if len(args) < 1 {
-				return &object.Error{Message: "os_get_env requires at least 1 argument (key)"}
-			}
-			key := args[0].Inspect()
-			if s, ok := args[0].(*object.String); ok {
-				key = s.Value
-			}
-			val, ok := os.LookupEnv(key)
-			if !ok {
-				if len(args) >= 2 {
-					return args[1]
-				}
-				return Null
-			}
-			return &object.String{Value: val}
-		},
-	})
+			return Null
+		}
+		return &object.String{Value: val}
+	}))
 
-	RegisterBuiltin("os_set_env", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			if err := CheckPermission(PermWrite); err != nil {
-				return &object.Error{Message: err.Error(), Fatal: true}
-			}
-			if len(args) < 2 {
-				return &object.Error{Message: "os_set_env requires at least 2 arguments (key, val)"}
-			}
-			key := args[0].Inspect()
-			if s, ok := args[0].(*object.String); ok {
-				key = s.Value
-			}
-			val := args[1].Inspect()
-			if s, ok := args[1].(*object.String); ok {
-				val = s.Value
-			}
-			if err := os.Setenv(key, val); err != nil {
-				return &object.Error{Message: fmt.Sprintf("os_set_env failed: %s", err)}
-			}
-			return True
-		},
-	})
+	RegisterBuiltin("os_set_env", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		if err := vmCheckPermission(vmCtx, PermWrite); err != nil {
+			return &object.Error{Message: err.Error(), Fatal: true}
+		}
+		if len(args) < 2 {
+			return &object.Error{Message: "os_set_env requires at least 2 arguments (key, val)"}
+		}
+		key := args[0].Inspect()
+		if s, ok := args[0].(*object.String); ok {
+			key = s.Value
+		}
+		val := args[1].Inspect()
+		if s, ok := args[1].(*object.String); ok {
+			val = s.Value
+		}
+		if err := os.Setenv(key, val); err != nil {
+			return &object.Error{Message: fmt.Sprintf("os_set_env failed: %s", err)}
+		}
+		return True
+	}))
 
 	RegisterBuiltin("os_cwd", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {

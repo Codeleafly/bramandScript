@@ -8,6 +8,7 @@ import (
 	"bramandscript/code"
 	"bramandscript/object"
 	"bramandscript/pkg"
+	"bramandscript/token"
 )
 
 type CompilerError struct {
@@ -44,6 +45,7 @@ type Bytecode struct {
 	Instructions code.Instructions
 	Constants    []object.Object
 	SourceMap    []int
+	NumLocals    int
 }
 
 type LoopContext struct {
@@ -74,7 +76,8 @@ type Compiler struct {
 	moduleExports       map[string][]string
 	moduleExportSymbols map[string]map[string]Symbol
 	moduleSingletons    map[string]Symbol
-	compileErr       error
+	moduleInitFns       map[string]int
+	compileErr          error
 	BaseDir          string
 	currentFile      string
 	currentSource    string
@@ -161,6 +164,7 @@ func New() *Compiler {
 		moduleExports:           make(map[string][]string),
 		moduleExportSymbols:     make(map[string]map[string]Symbol),
 		moduleSingletons:        make(map[string]Symbol),
+		moduleInitFns:           make(map[string]int),
 		importedModulePaths:     make(map[string]string),
 		importedModuleSources:   make(map[string][]byte),
 		importedModuleManifests: make(map[string]*pkg.Manifest),
@@ -215,6 +219,91 @@ func (c *Compiler) leaveBlockScope() {
 	}
 }
 
+func (c *Compiler) setLine(tok token.Token) {
+	if tok.Line > 0 {
+		c.currentLine = tok.Line
+	}
+}
+
+func (c *Compiler) resolveBuiltinSymbol(name string) (Symbol, error) {
+	if root := c.rootSymbolTable(); root != nil {
+		if sym, ok := root.store[name]; ok && sym.Scope == BuiltinScope {
+			return sym, nil
+		}
+	}
+	for i, b := range Builtins {
+		if b.Name == name {
+			return Symbol{Name: name, Scope: BuiltinScope, Index: i}, nil
+		}
+	}
+	return Symbol{}, fmt.Errorf("undefined builtin '%s'", name)
+}
+
+func (c *Compiler) emitBuiltin(name string) error {
+	sym, err := c.resolveBuiltinSymbol(name)
+	if err != nil {
+		return err
+	}
+	c.emit(code.OpGetBuiltin, sym.Index)
+	return nil
+}
+
+func (c *Compiler) defineScopedVar(name string, isConst bool) Symbol {
+	if len(c.loops) > 0 {
+		return c.symbolTable.DefineLocal(name, isConst)
+	}
+	return c.symbolTable.Define(name, isConst)
+}
+
+func (c *Compiler) emitDefineVar(sym Symbol) {
+	if sym.Scope == GlobalScope {
+		c.emit(code.OpSetGlobal, sym.Index)
+	} else if len(c.loops) > 0 {
+		c.emit(code.OpDefLocal, sym.Index)
+	} else {
+		c.emit(code.OpSetLocal, sym.Index)
+	}
+}
+
+func (c *Compiler) checkNotConstRedecl(name string, line, col int) error {
+	if existing, ok := c.symbolTable.store[name]; ok && existing.IsConst {
+		return c.makeError(line, col, "cannot re-declare constant '%s'", name)
+	}
+	return nil
+}
+
+func hasSpreadArg(args []ast.Expression) bool {
+	for _, a := range args {
+		if _, ok := a.(*ast.SpreadExpression); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Compiler) compileCallArgsAndEmit(args []ast.Expression, line, col int) error {
+	if hasSpreadArg(args) || len(args) > 255 {
+		if len(args) > 65535 {
+			return c.makeError(line, col, "call exceeds maximum of 65535 arguments")
+		}
+		for _, a := range args {
+			if err := c.Compile(a); err != nil {
+				return err
+			}
+		}
+		c.emit(code.OpArray, len(args))
+		c.emit(code.OpCallSpread)
+		return nil
+	}
+	for _, a := range args {
+		if err := c.Compile(a); err != nil {
+			return err
+		}
+	}
+	c.emit(code.OpCall, len(args))
+	return nil
+}
+
 func (c *Compiler) Compile(node ast.Node) error {
 	if c.compileErr != nil {
 		return c.compileErr
@@ -233,6 +322,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 	}
 	switch node := node.(type) {
 	case *ast.InfixExpression:
+		c.setLine(node.Token)
 		if node.Operator == "<" {
 			err := c.Compile(node.Right)
 			if err != nil {
@@ -344,6 +434,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 	case *ast.PrefixExpression:
+		c.setLine(node.Token)
 		err := c.Compile(node.Right)
 		if err != nil {
 			return err
@@ -363,6 +454,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 	case *ast.IfExpression:
+		c.setLine(node.Token)
 		err := c.Compile(node.Condition)
 		if err != nil {
 			return err
@@ -498,6 +590,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 		for i := startIdx; i < len(node.Parts); i++ {
+			if node.Parts[i] == nil {
+				continue
+			}
 			err := c.Compile(node.Parts[i])
 			if err != nil {
 				return err
@@ -526,6 +621,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.loadSymbol(symbol)
 
 	case *ast.ArrayLiteral:
+		c.setLine(node.Token)
 		if len(node.Elements) > 65535 {
 			return c.makeError(node.Token.Line, node.Token.Col, "array literal exceeds maximum size of 65535 elements")
 		}
@@ -538,6 +634,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.emit(code.OpArray, len(node.Elements))
 
 	case *ast.TupleLiteral:
+		c.setLine(node.Token)
 		if len(node.Elements) > 65535 {
 			return c.makeError(node.Token.Line, node.Token.Col, "tuple literal exceeds maximum size of 65535 elements")
 		}
@@ -550,6 +647,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.emit(code.OpTuple, len(node.Elements))
 
 	case *ast.SpreadExpression:
+		c.setLine(node.Token)
 		err := c.Compile(node.Value)
 		if err != nil {
 			return err
@@ -557,6 +655,7 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.emit(code.OpSpread)
 
 	case *ast.HashLiteral:
+		c.setLine(node.Token)
 		if len(node.Entries) > 0 {
 			if len(node.Entries)*2 > 65535 {
 				return c.makeError(node.Token.Line, node.Token.Col, "hash literal exceeds maximum size of 32767 entries")
@@ -598,6 +697,10 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 	case *ast.IndexExpression:
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
+		}
+		c.setLine(node.Token)
 		err := c.Compile(node.Left)
 		if err != nil {
 			return err
@@ -609,11 +712,13 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.emit(code.OpIndex)
 
 	case *ast.SliceExpression:
-		sliceBuiltin, ok := c.symbolTable.Resolve("slice")
-		if !ok {
-			return fmt.Errorf("undefined builtin 'slice'")
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
 		}
-		c.loadSymbol(sliceBuiltin)
+		c.setLine(node.Token)
+		if err := c.emitBuiltin("slice"); err != nil {
+			return err
+		}
 
 		err := c.Compile(node.Left)
 		if err != nil {
@@ -649,7 +754,10 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 	case *ast.DotExpression:
-		c.currentLine = node.Token.Line
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
+		}
+		c.setLine(node.Token)
 		err := c.Compile(node.Left)
 		if err != nil {
 			return err
@@ -659,7 +767,10 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.emit(code.OpIndex)
 
 	case *ast.OptionalDotExpression:
-		c.currentLine = node.Token.Line
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
+		}
+		c.setLine(node.Token)
 		err := c.Compile(node.Left)
 		if err != nil {
 			return err
@@ -675,7 +786,10 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.changeOperand(jumpNullPos, afterChainPos)
 
 	case *ast.OptionalIndexExpression:
-		c.currentLine = node.Token.Line
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
+		}
+		c.setLine(node.Token)
 		err := c.Compile(node.Left)
 		if err != nil {
 			return err
@@ -693,7 +807,10 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.changeOperand(jumpNullPos, afterChainPos)
 
 	case *ast.OptionalCallExpression:
-		c.currentLine = node.Token.Line
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
+		}
+		c.setLine(node.Token)
 		err := c.Compile(node.Function)
 		if err != nil {
 			return err
@@ -701,13 +818,9 @@ func (c *Compiler) Compile(node ast.Node) error {
 		c.emit(code.OpDup)
 		jumpNullPos := c.emit(code.OpJumpNull, 9999)
 
-		for _, a := range node.Arguments {
-			err := c.Compile(a)
-			if err != nil {
-				return err
-			}
+		if err := c.compileCallArgsAndEmit(node.Arguments, node.Token.Line, node.Token.Col); err != nil {
+			return err
 		}
-		c.emit(code.OpCall, len(node.Arguments))
 
 		afterCallPos := len(c.currentInstructions())
 		c.changeOperand(jumpNullPos, afterCallPos)
@@ -748,509 +861,52 @@ func (c *Compiler) Compile(node ast.Node) error {
 		return c.Compile(call)
 
 	case *ast.MatchExpression:
-		c.enterBlockScope()
-		c.currentLine = node.Token.Line
-		c.iterCount++
-		subjName := fmt.Sprintf("__match_subj_%d", c.iterCount)
-
-		err := c.Compile(node.Subject)
-		if err != nil {
-			c.leaveBlockScope()
-			return err
-		}
-		subjSym := c.symbolTable.Define(subjName, false)
-		if subjSym.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, subjSym.Index)
-		} else {
-			c.emit(code.OpSetLocal, subjSym.Index)
-		}
-
-		endJumps := []int{}
-		var defaultClause *ast.MatchClause
-
-		for _, clause := range node.Clauses {
-			if len(clause.Values) == 0 {
-				defaultClause = clause
-				continue
-			}
-
-			var nextCaseJumps []int
-
-			if len(clause.Values) == 1 {
-				val := clause.Values[0]
-				if tup, ok := val.(*ast.TupleLiteral); ok && isPatternWithBindings(tup) {
-					typeBuiltin, _ := c.symbolTable.Resolve("type")
-					c.loadSymbol(typeBuiltin)
-					c.loadSymbol(subjSym)
-					c.emit(code.OpCall, 1)
-					c.emit(code.OpConstant, c.addConstant(&object.String{Value: "TUPLE"}))
-					c.emit(code.OpEqual)
-
-					lenBuiltin, _ := c.symbolTable.Resolve("len")
-					c.loadSymbol(lenBuiltin)
-					c.loadSymbol(subjSym)
-					c.emit(code.OpCall, 1)
-					c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(len(tup.Elements))}))
-					c.emit(code.OpEqual)
-					c.emit(code.OpAnd)
-
-					nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-
-					c.enterBlockScope()
-					for i, el := range tup.Elements {
-						if ident, ok := el.(*ast.Identifier); ok {
-							if ident.Value != "_" {
-								c.loadSymbol(subjSym)
-								c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
-								c.emit(code.OpIndex)
-								sym := c.symbolTable.Define(ident.Value, false)
-								if sym.Scope == GlobalScope {
-									c.emit(code.OpSetGlobal, sym.Index)
-								} else {
-									c.emit(code.OpSetLocal, sym.Index)
-								}
-							}
-						} else {
-							c.loadSymbol(subjSym)
-							c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
-							c.emit(code.OpIndex)
-							err := c.Compile(el)
-							if err != nil {
-								c.leaveBlockScope()
-								return err
-							}
-							c.emit(code.OpEqual)
-							nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-						}
-					}
-
-					if clause.Guard != nil {
-						err := c.Compile(clause.Guard)
-						if err != nil {
-							c.leaveBlockScope()
-							return err
-						}
-						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-					}
-
-					if err := c.compileBlockAsExpression(clause.Body); err != nil {
-						c.leaveBlockScope()
-						return err
-					}
-					c.leaveBlockScope()
-
-					endJump := c.emit(code.OpJump, 9999)
-					endJumps = append(endJumps, endJump)
-
-					for _, j := range nextCaseJumps {
-						c.changeOperand(j, len(c.currentInstructions()))
-					}
-					continue
-
-				} else if arr, ok := val.(*ast.ArrayLiteral); ok && isPatternWithBindings(arr) {
-					typeBuiltin, _ := c.symbolTable.Resolve("type")
-					c.loadSymbol(typeBuiltin)
-					c.loadSymbol(subjSym)
-					c.emit(code.OpCall, 1)
-					c.emit(code.OpConstant, c.addConstant(&object.String{Value: "ARRAY"}))
-					c.emit(code.OpEqual)
-
-					lenBuiltin, _ := c.symbolTable.Resolve("len")
-					c.loadSymbol(lenBuiltin)
-					c.loadSymbol(subjSym)
-					c.emit(code.OpCall, 1)
-					c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(len(arr.Elements))}))
-					c.emit(code.OpEqual)
-					c.emit(code.OpAnd)
-
-					nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-
-					c.enterBlockScope()
-					for i, el := range arr.Elements {
-						if ident, ok := el.(*ast.Identifier); ok {
-							if ident.Value != "_" {
-								c.loadSymbol(subjSym)
-								c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
-								c.emit(code.OpIndex)
-								sym := c.symbolTable.Define(ident.Value, false)
-								if sym.Scope == GlobalScope {
-									c.emit(code.OpSetGlobal, sym.Index)
-								} else {
-									c.emit(code.OpSetLocal, sym.Index)
-								}
-							}
-						} else {
-							c.loadSymbol(subjSym)
-							c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
-							c.emit(code.OpIndex)
-							err := c.Compile(el)
-							if err != nil {
-								c.leaveBlockScope()
-								return err
-							}
-							c.emit(code.OpEqual)
-							nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-						}
-					}
-
-					if clause.Guard != nil {
-						err := c.Compile(clause.Guard)
-						if err != nil {
-							c.leaveBlockScope()
-							return err
-						}
-						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-					}
-
-					if err := c.compileBlockAsExpression(clause.Body); err != nil {
-						c.leaveBlockScope()
-						return err
-					}
-					c.leaveBlockScope()
-
-					endJump := c.emit(code.OpJump, 9999)
-					endJumps = append(endJumps, endJump)
-
-					for _, j := range nextCaseJumps {
-						c.changeOperand(j, len(c.currentInstructions()))
-					}
-					continue
-
-				} else if hash, ok := val.(*ast.HashLiteral); ok && isPatternWithBindings(hash) {
-					typeBuiltin, _ := c.symbolTable.Resolve("type")
-					c.loadSymbol(typeBuiltin)
-					c.loadSymbol(subjSym)
-					c.emit(code.OpCall, 1)
-					c.emit(code.OpConstant, c.addConstant(&object.String{Value: "HASH"}))
-					c.emit(code.OpEqual)
-
-					nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-
-					c.enterBlockScope()
-					entries := hash.Entries
-					if len(entries) == 0 && len(hash.Pairs) > 0 {
-						for k, v := range hash.Pairs {
-							entries = append(entries, ast.HashEntry{Key: k, Value: v})
-						}
-					}
-					for _, entry := range entries {
-						keyExpr := entry.Key
-						valExpr := entry.Value
-						if valExpr == nil {
-							valExpr = keyExpr
-						}
-						if ident, ok := valExpr.(*ast.Identifier); ok {
-							if ident.Value != "_" {
-								c.loadSymbol(subjSym)
-								err := c.Compile(keyExpr)
-								if err != nil {
-									c.leaveBlockScope()
-									return err
-								}
-								c.emit(code.OpIndex)
-								sym := c.symbolTable.Define(ident.Value, false)
-								if sym.Scope == GlobalScope {
-									c.emit(code.OpSetGlobal, sym.Index)
-								} else {
-									c.emit(code.OpSetLocal, sym.Index)
-								}
-							}
-						} else {
-							c.loadSymbol(subjSym)
-							err := c.Compile(keyExpr)
-							if err != nil {
-								c.leaveBlockScope()
-								return err
-							}
-							c.emit(code.OpIndex)
-							err = c.Compile(valExpr)
-							if err != nil {
-								c.leaveBlockScope()
-								return err
-							}
-							c.emit(code.OpEqual)
-							nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-						}
-					}
-
-					if clause.Guard != nil {
-						err := c.Compile(clause.Guard)
-						if err != nil {
-							c.leaveBlockScope()
-							return err
-						}
-						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-					}
-
-					if err := c.compileBlockAsExpression(clause.Body); err != nil {
-						c.leaveBlockScope()
-						return err
-					}
-					c.leaveBlockScope()
-
-					endJump := c.emit(code.OpJump, 9999)
-					endJumps = append(endJumps, endJump)
-
-					for _, j := range nextCaseJumps {
-						c.changeOperand(j, len(c.currentInstructions()))
-					}
-					continue
-
-				} else if ident, ok := val.(*ast.Identifier); ok {
-					if ident.Value == "_" && clause.Guard == nil {
-						defaultClause = clause
-						continue
-					}
-
-					c.enterBlockScope()
-					if ident.Value != "_" {
-						c.loadSymbol(subjSym)
-						sym := c.symbolTable.Define(ident.Value, false)
-						if sym.Scope == GlobalScope {
-							c.emit(code.OpSetGlobal, sym.Index)
-						} else {
-							c.emit(code.OpSetLocal, sym.Index)
-						}
-					}
-
-					if clause.Guard != nil {
-						err := c.Compile(clause.Guard)
-						if err != nil {
-							c.leaveBlockScope()
-							return err
-						}
-						nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-					}
-
-					if err := c.compileBlockAsExpression(clause.Body); err != nil {
-						c.leaveBlockScope()
-						return err
-					}
-					c.leaveBlockScope()
-
-					endJump := c.emit(code.OpJump, 9999)
-					endJumps = append(endJumps, endJump)
-
-					for _, j := range nextCaseJumps {
-						c.changeOperand(j, len(c.currentInstructions()))
-					}
-					if clause.Guard == nil {
-						break
-					}
-					continue
-				}
-			}
-
-			for i, val := range clause.Values {
-				c.loadSymbol(subjSym)
-				err := c.Compile(val)
-				if err != nil {
-					return err
-				}
-				c.emit(code.OpEqual)
-				if i > 0 {
-					c.emit(code.OpOr)
-				}
-			}
-
-			nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-
-			if clause.Guard != nil {
-				err := c.Compile(clause.Guard)
-				if err != nil {
-					return err
-				}
-				nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
-			}
-
-			if err := c.compileBlockAsExpression(clause.Body); err != nil {
-				return err
-			}
-
-			endJump := c.emit(code.OpJump, 9999)
-			endJumps = append(endJumps, endJump)
-
-			for _, j := range nextCaseJumps {
-				c.changeOperand(j, len(c.currentInstructions()))
-			}
-		}
-
-		if defaultClause != nil {
-			if err := c.compileBlockAsExpression(defaultClause.Body); err != nil {
-				return err
-			}
-		} else {
-			c.emit(code.OpNull)
-		}
-
-		afterMatchPos := len(c.currentInstructions())
-		for _, ej := range endJumps {
-			c.changeOperand(ej, afterMatchPos)
-		}
-		c.leaveBlockScope()
+		return c.compileMatchExpression(node)
 
 	case *ast.FunctionLiteral:
-		outerLoops := c.loops
-		outerTryStack := c.tryStack
-		c.loops = []LoopContext{}
-		c.tryStack = nil
-
-		c.enterScope()
-
-		if node.Name != "" {
-			c.symbolTable.DefineFunctionName(node.Name)
-		}
-
-		for _, p := range node.Parameters {
-			c.symbolTable.Define(p.Value, false)
-		}
-
-		err := c.Compile(node.Body)
-		if err != nil {
-			c.loops = outerLoops
-			c.tryStack = outerTryStack
-			return err
-		}
-
-		if c.lastInstructionIs(code.OpPop) {
-			c.replaceLastPopWithReturn()
-		}
-		if !c.lastInstructionIs(code.OpReturnValue) {
-			c.emit(code.OpReturn)
-		}
-
-		freeSymbols := c.symbolTable.FreeSymbols
-		numLocals := c.symbolTable.numDefinitions
-		if numLocals > 65535 {
-			c.loops = outerLoops
-			c.tryStack = outerTryStack
-			return c.makeError(node.Token.Line, node.Token.Col, "function scope exceeds maximum of 65535 local variables")
-		}
-		instructions, sourceLines := c.leaveScope()
-		c.loops = outerLoops
-		c.tryStack = outerTryStack
-
-		for _, s := range freeSymbols {
-			switch s.Scope {
-			case LocalScope:
-				c.emit(code.OpGetLocalCell, s.Index)
-			case FreeScope:
-				c.emit(code.OpGetFreeCell, s.Index)
-			case FunctionScope:
-				c.emit(code.OpCurrentClosure)
-			default:
-				c.loadSymbol(s)
-			}
-		}
-
-		freeNames := make([]string, len(freeSymbols))
-		for i, s := range freeSymbols {
-			freeNames[i] = s.Name
-		}
-
-		fnName := node.Name
-		if fnName == "" {
-			fnName = "<anonymous>"
-		}
-
-		compiledFn := &object.CompiledFunction{
-			Name:          fnName,
-			Instructions:  instructions,
-			NumLocals:     numLocals,
-			NumParameters: len(node.Parameters),
-			SourceMap:     sourceLines,
-			FreeNames:     freeNames,
-			Contract:      c.currentContract,
-			IsAsync:       node.IsAsync,
-		}
-
-		fnIndex := c.addConstant(compiledFn)
-		c.emit(code.OpClosure, fnIndex, len(freeSymbols))
-
+		return c.compileFunctionLiteral(node)
 
 	case *ast.CallExpression:
-		if optDot, ok := node.Function.(*ast.OptionalDotExpression); ok {
-			c.currentLine = optDot.Token.Line
-			err := c.Compile(optDot.Left)
-			if err != nil {
-				return err
-			}
-			c.emit(code.OpDup)
-			jumpNullPos := c.emit(code.OpJumpNull, 9999)
-
-			key := &object.String{Value: optDot.Field.Value}
-			c.emit(code.OpConstant, c.addConstant(key))
-			c.emit(code.OpIndex)
-
-			for _, a := range node.Arguments {
-				err := c.Compile(a)
-				if err != nil {
-					return err
-				}
-			}
-			c.emit(code.OpCall, len(node.Arguments))
-
-			afterCallPos := len(c.currentInstructions())
-			c.changeOperand(jumpNullPos, afterCallPos)
-			return nil
+		if handled, err := c.tryCompileOptionalChain(node); handled {
+			return err
 		}
-
-		if optIdx, ok := node.Function.(*ast.OptionalIndexExpression); ok {
-			c.currentLine = optIdx.Token.Line
-			err := c.Compile(optIdx.Left)
-			if err != nil {
-				return err
-			}
-			c.emit(code.OpDup)
-			jumpNullPos := c.emit(code.OpJumpNull, 9999)
-
-			err = c.Compile(optIdx.Index)
-			if err != nil {
-				return err
-			}
-			c.emit(code.OpIndex)
-
-			for _, a := range node.Arguments {
-				err := c.Compile(a)
-				if err != nil {
-					return err
-				}
-			}
-			c.emit(code.OpCall, len(node.Arguments))
-
-			afterCallPos := len(c.currentInstructions())
-			c.changeOperand(jumpNullPos, afterCallPos)
-			return nil
-		}
-
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		err := c.Compile(node.Function)
 		if err != nil {
 			return err
 		}
-		for _, a := range node.Arguments {
-			err := c.Compile(a)
-			if err != nil {
-				return err
-			}
+		c.setLine(node.Token)
+		if err := c.compileCallArgsAndEmit(node.Arguments, node.Token.Line, node.Token.Col); err != nil {
+			return err
 		}
-		c.currentLine = node.Token.Line
-		c.emit(code.OpCall, len(node.Arguments))
 
 	case *ast.SpawnExpression:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if call, ok := node.Call.(*ast.CallExpression); ok {
 			err := c.Compile(call.Function)
 			if err != nil {
 				return err
 			}
-			for _, a := range call.Arguments {
-				err := c.Compile(a)
-				if err != nil {
-					return err
+			if hasSpreadArg(call.Arguments) || len(call.Arguments) > 255 {
+				if len(call.Arguments) > 65535 {
+					return c.makeError(node.Token.Line, node.Token.Col, "spawn call exceeds maximum of 65535 arguments")
 				}
+				for _, a := range call.Arguments {
+					if err := c.Compile(a); err != nil {
+						return err
+					}
+				}
+				c.emit(code.OpArray, len(call.Arguments))
+				c.emit(code.OpSpawnSpread)
+			} else {
+				for _, a := range call.Arguments {
+					err := c.Compile(a)
+					if err != nil {
+						return err
+					}
+				}
+				c.emit(code.OpSpawn, len(call.Arguments))
 			}
-			c.emit(code.OpSpawn, len(call.Arguments))
 		} else {
 			err := c.Compile(node.Call)
 			if err != nil {
@@ -1260,12 +916,10 @@ func (c *Compiler) Compile(node ast.Node) error {
 		}
 
 	case *ast.ActorExpression:
-		c.currentLine = node.Token.Line
-		spawnBuiltin, ok := c.symbolTable.Resolve("actor_spawn")
-		if !ok {
-			return fmt.Errorf("undefined builtin 'actor_spawn'")
+		c.setLine(node.Token)
+		if err := c.emitBuiltin("actor_spawn"); err != nil {
+			return err
 		}
-		c.emit(code.OpGetBuiltin, spawnBuiltin.Index)
 
 		err := c.Compile(node.Handler)
 		if err != nil {
@@ -1462,18 +1116,616 @@ func (c *Compiler) Bytecode() *Bytecode {
 	if c.Optimize {
 		instructions, sourceLines = OptimizeBytecodeWithSourceMap(instructions, sourceLines)
 	}
+	numLocals := 0
+	if root := c.rootSymbolTable(); root != nil {
+		numLocals = root.NumLocals()
+		if numLocals > 65535 && c.compileErr == nil {
+			c.compileErr = fmt.Errorf("top-level scope exceeds maximum of 65535 local variables")
+		}
+	}
 	return &Bytecode{
 		Instructions: instructions,
 		Constants:    c.constants,
 		SourceMap:    sourceLines,
+		NumLocals:    numLocals,
 	}
+}
+
+type optionalChainStep struct {
+	node     ast.Expression
+	optional bool
+}
+
+func (c *Compiler) tryCompileOptionalChain(node ast.Expression) (bool, error) {
+	var steps []optionalChainStep
+	hasOptional := false
+	curr := node
+
+	for curr != nil {
+		switch e := curr.(type) {
+		case *ast.DotExpression:
+			steps = append(steps, optionalChainStep{node: e, optional: false})
+			curr = e.Left
+		case *ast.OptionalDotExpression:
+			hasOptional = true
+			steps = append(steps, optionalChainStep{node: e, optional: true})
+			curr = e.Left
+		case *ast.IndexExpression:
+			steps = append(steps, optionalChainStep{node: e, optional: false})
+			curr = e.Left
+		case *ast.OptionalIndexExpression:
+			hasOptional = true
+			steps = append(steps, optionalChainStep{node: e, optional: true})
+			curr = e.Left
+		case *ast.CallExpression:
+			steps = append(steps, optionalChainStep{node: e, optional: false})
+			curr = e.Function
+		case *ast.OptionalCallExpression:
+			hasOptional = true
+			steps = append(steps, optionalChainStep{node: e, optional: true})
+			curr = e.Function
+		case *ast.SliceExpression:
+			steps = append(steps, optionalChainStep{node: e, optional: false})
+			curr = e.Left
+		default:
+			goto doneCollect
+		}
+	}
+doneCollect:
+	if !hasOptional {
+		return false, nil
+	}
+
+	if err := c.Compile(curr); err != nil {
+		return true, err
+	}
+
+	var jumpNullPositions []int
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := steps[i]
+		if step.optional {
+			c.emit(code.OpDup)
+			jumpNullPositions = append(jumpNullPositions, c.emit(code.OpJumpNull, 9999))
+		}
+		switch s := step.node.(type) {
+		case *ast.DotExpression:
+			c.setLine(s.Token)
+			key := &object.String{Value: s.Field.Value}
+			c.emit(code.OpConstant, c.addConstant(key))
+			c.emit(code.OpIndex)
+		case *ast.OptionalDotExpression:
+			c.setLine(s.Token)
+			key := &object.String{Value: s.Field.Value}
+			c.emit(code.OpConstant, c.addConstant(key))
+			c.emit(code.OpIndex)
+		case *ast.IndexExpression:
+			c.setLine(s.Token)
+			if err := c.Compile(s.Index); err != nil {
+				return true, err
+			}
+			c.emit(code.OpIndex)
+		case *ast.OptionalIndexExpression:
+			c.setLine(s.Token)
+			if err := c.Compile(s.Index); err != nil {
+				return true, err
+			}
+			c.emit(code.OpIndex)
+		case *ast.CallExpression:
+			c.setLine(s.Token)
+			if err := c.compileCallArgsAndEmit(s.Arguments, s.Token.Line, s.Token.Col); err != nil {
+				return true, err
+			}
+		case *ast.OptionalCallExpression:
+			c.setLine(s.Token)
+			if err := c.compileCallArgsAndEmit(s.Arguments, s.Token.Line, s.Token.Col); err != nil {
+				return true, err
+			}
+		case *ast.SliceExpression:
+			c.setLine(s.Token)
+			c.iterCount++
+			tmpName := fmt.Sprintf("__opt_slice_%d", c.iterCount)
+			tmpSym := c.defineScopedVar(tmpName, false)
+			c.emitDefineVar(tmpSym)
+			if err := c.emitBuiltin("slice"); err != nil {
+				return true, err
+			}
+			c.loadSymbol(tmpSym)
+			if s.Start != nil {
+				if err := c.Compile(s.Start); err != nil {
+					return true, err
+				}
+			} else {
+				c.emit(code.OpNull)
+			}
+			if s.End != nil {
+				if err := c.Compile(s.End); err != nil {
+					return true, err
+				}
+			} else {
+				c.emit(code.OpNull)
+			}
+			if s.Step != nil {
+				if err := c.Compile(s.Step); err != nil {
+					return true, err
+				}
+				c.emit(code.OpCall, 4)
+			} else {
+				c.emit(code.OpCall, 3)
+			}
+		}
+	}
+
+	endPos := len(c.currentInstructions())
+	for _, j := range jumpNullPositions {
+		c.changeOperand(j, endPos)
+	}
+	return true, nil
+}
+
+func (c *Compiler) compileFunctionLiteral(node *ast.FunctionLiteral) error {
+	c.setLine(node.Token)
+	outerLoops := c.loops
+	outerTryStack := c.tryStack
+	savedScopeIdx := c.scopeIndex
+	savedSymTable := c.symbolTable
+	c.loops = []LoopContext{}
+	c.tryStack = nil
+
+	c.enterScope()
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			c.scopes = c.scopes[:savedScopeIdx+1]
+			c.scopeIndex = savedScopeIdx
+			c.symbolTable = savedSymTable
+		}
+		c.loops = outerLoops
+		c.tryStack = outerTryStack
+	}()
+
+	if node.Name != "" {
+		c.symbolTable.DefineFunctionName(node.Name)
+	}
+
+	for _, p := range node.Parameters {
+		c.symbolTable.Define(p.Value, false)
+	}
+
+	err := c.Compile(node.Body)
+	if err != nil {
+		return err
+	}
+
+	if c.lastInstructionIs(code.OpPop) {
+		c.replaceLastPopWithReturn()
+	}
+	if !c.lastInstructionIs(code.OpReturnValue) {
+		c.emit(code.OpReturn)
+	}
+
+	freeSymbols := c.symbolTable.FreeSymbols
+	numLocals := c.symbolTable.numDefinitions
+	if numLocals > 65535 {
+		return c.makeError(node.Token.Line, node.Token.Col, "function scope exceeds maximum of 65535 local variables")
+	}
+	instructions, sourceLines := c.leaveScope()
+	cleaned = true
+	c.loops = outerLoops
+	c.tryStack = outerTryStack
+
+	for _, s := range freeSymbols {
+		switch s.Scope {
+		case LocalScope:
+			c.emit(code.OpGetLocalCell, s.Index)
+		case FreeScope:
+			c.emit(code.OpGetFreeCell, s.Index)
+		case FunctionScope:
+			c.emit(code.OpCurrentClosure)
+		default:
+			c.loadSymbol(s)
+		}
+	}
+
+	freeNames := make([]string, len(freeSymbols))
+	for i, s := range freeSymbols {
+		freeNames[i] = s.Name
+	}
+
+	fnName := node.Name
+	if fnName == "" {
+		fnName = "<anonymous>"
+	}
+
+	compiledFn := &object.CompiledFunction{
+		Name:          fnName,
+		Instructions:  instructions,
+		NumLocals:     numLocals,
+		NumParameters: len(node.Parameters),
+		SourceMap:     sourceLines,
+		FreeNames:     freeNames,
+		Contract:      c.currentContract,
+		IsAsync:       node.IsAsync,
+	}
+
+	fnIndex := c.addConstant(compiledFn)
+	c.emit(code.OpClosure, fnIndex, len(freeSymbols))
+	return c.compileErr
+}
+
+func (c *Compiler) compileMatchExpression(node *ast.MatchExpression) error {
+	savedSymTable := c.symbolTable
+	defer func() {
+		c.symbolTable = savedSymTable
+	}()
+
+	c.enterBlockScope()
+	c.setLine(node.Token)
+	c.iterCount++
+	subjName := fmt.Sprintf("__match_subj_%d", c.iterCount)
+
+	if err := c.Compile(node.Subject); err != nil {
+		return err
+	}
+	subjSym := c.defineScopedVar(subjName, false)
+	c.emitDefineVar(subjSym)
+
+	endJumps := []int{}
+	var defaultClause *ast.MatchClause
+
+	for _, clause := range node.Clauses {
+		if len(clause.Values) == 0 {
+			defaultClause = clause
+			continue
+		}
+
+		var nextCaseJumps []int
+
+		if len(clause.Values) == 1 {
+			val := clause.Values[0]
+			if ident, ok := val.(*ast.Identifier); ok && ident.Value == "_" && clause.Guard == nil {
+				defaultClause = clause
+				continue
+			}
+
+			if isPatternWithBindings(val) {
+				clauseSavedSym := c.symbolTable
+				c.enterBlockScope()
+
+				if err := c.compileMatchPattern(subjSym, val, &nextCaseJumps); err != nil {
+					c.symbolTable = clauseSavedSym
+					return err
+				}
+
+				if clause.Guard != nil {
+					if err := c.Compile(clause.Guard); err != nil {
+						c.symbolTable = clauseSavedSym
+						return err
+					}
+					nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
+				}
+
+				if err := c.compileBlockAsExpression(clause.Body); err != nil {
+					c.symbolTable = clauseSavedSym
+					return err
+				}
+				c.symbolTable = clauseSavedSym
+
+				endJumps = append(endJumps, c.emit(code.OpJump, 9999))
+				for _, j := range nextCaseJumps {
+					c.changeOperand(j, len(c.currentInstructions()))
+				}
+				if _, isIdent := val.(*ast.Identifier); isIdent && clause.Guard == nil {
+					break
+				}
+				continue
+			}
+
+			if ident, ok := val.(*ast.Identifier); ok {
+				clauseSavedSym := c.symbolTable
+				c.enterBlockScope()
+				if ident.Value != "_" {
+					c.loadSymbol(subjSym)
+					sym := c.defineScopedVar(ident.Value, false)
+					c.emitDefineVar(sym)
+				}
+				if clause.Guard != nil {
+					if err := c.Compile(clause.Guard); err != nil {
+						c.symbolTable = clauseSavedSym
+						return err
+					}
+					nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
+				}
+				if err := c.compileBlockAsExpression(clause.Body); err != nil {
+					c.symbolTable = clauseSavedSym
+					return err
+				}
+				c.symbolTable = clauseSavedSym
+
+				endJumps = append(endJumps, c.emit(code.OpJump, 9999))
+				for _, j := range nextCaseJumps {
+					c.changeOperand(j, len(c.currentInstructions()))
+				}
+				if clause.Guard == nil {
+					break
+				}
+				continue
+			}
+		}
+
+		if len(clause.Values) == 1 {
+			c.loadSymbol(subjSym)
+			if err := c.Compile(clause.Values[0]); err != nil {
+				return err
+			}
+			c.emit(code.OpEqual)
+			nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
+		} else {
+			var matchSuccessJumps []int
+			for _, val := range clause.Values {
+				c.loadSymbol(subjSym)
+				if err := c.Compile(val); err != nil {
+					return err
+				}
+				c.emit(code.OpEqual)
+				matchSuccessJumps = append(matchSuccessJumps, c.emit(code.OpJumpTruthy, 9999))
+			}
+			nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJump, 9999))
+			matchBodyPos := len(c.currentInstructions())
+			for _, mj := range matchSuccessJumps {
+				c.changeOperand(mj, matchBodyPos)
+			}
+		}
+
+		if clause.Guard != nil {
+			if err := c.Compile(clause.Guard); err != nil {
+				return err
+			}
+			nextCaseJumps = append(nextCaseJumps, c.emit(code.OpJumpNotTruthy, 9999))
+		}
+
+		if err := c.compileBlockAsExpression(clause.Body); err != nil {
+			return err
+		}
+
+		endJumps = append(endJumps, c.emit(code.OpJump, 9999))
+		for _, j := range nextCaseJumps {
+			c.changeOperand(j, len(c.currentInstructions()))
+		}
+	}
+
+	if defaultClause != nil {
+		if err := c.compileBlockAsExpression(defaultClause.Body); err != nil {
+			return err
+		}
+	} else {
+		c.emit(code.OpNull)
+	}
+
+	afterMatchPos := len(c.currentInstructions())
+	for _, ej := range endJumps {
+		c.changeOperand(ej, afterMatchPos)
+	}
+	return c.compileErr
+}
+
+func (c *Compiler) compileMatchPattern(subjSym Symbol, pattern ast.Expression, failJumps *[]int) error {
+	switch p := pattern.(type) {
+	case *ast.Identifier:
+		if p.Value == "_" {
+			return nil
+		}
+		c.loadSymbol(subjSym)
+		sym := c.defineScopedVar(p.Value, false)
+		c.emitDefineVar(sym)
+		return nil
+
+	case *ast.TupleLiteral:
+		return c.compileSeqMatchPattern(subjSym, "TUPLE", p.Elements, p.Token, failJumps)
+
+	case *ast.ArrayLiteral:
+		return c.compileSeqMatchPattern(subjSym, "ARRAY", p.Elements, p.Token, failJumps)
+
+	case *ast.HashLiteral:
+		if err := c.emitBuiltin("type"); err != nil {
+			return err
+		}
+		c.loadSymbol(subjSym)
+		c.emit(code.OpCall, 1)
+		c.emit(code.OpConstant, c.addConstant(&object.String{Value: "HASH"}))
+		c.emit(code.OpEqual)
+		*failJumps = append(*failJumps, c.emit(code.OpJumpNotTruthy, 9999))
+
+		entries := p.Entries
+		if len(entries) == 0 && len(p.Pairs) > 0 {
+			for k, v := range p.Pairs {
+				entries = append(entries, ast.HashEntry{Key: k, Value: v})
+			}
+		}
+
+		for _, entry := range entries {
+			keyExpr := entry.Key
+			valExpr := entry.Value
+			if valExpr == nil {
+				valExpr = keyExpr
+			}
+
+			c.iterCount++
+			kSym := c.defineScopedVar(fmt.Sprintf("__match_hk_%d", c.iterCount), false)
+			if err := c.Compile(keyExpr); err != nil {
+				return err
+			}
+			c.emitDefineVar(kSym)
+
+			if err := c.emitBuiltin("contains"); err != nil {
+				return err
+			}
+			c.loadSymbol(subjSym)
+			c.loadSymbol(kSym)
+			c.emit(code.OpCall, 2)
+			*failJumps = append(*failJumps, c.emit(code.OpJumpNotTruthy, 9999))
+
+			if ident, ok := valExpr.(*ast.Identifier); ok {
+				if ident.Value != "_" {
+					c.loadSymbol(subjSym)
+					c.loadSymbol(kSym)
+					c.emit(code.OpIndex)
+					sym := c.defineScopedVar(ident.Value, false)
+					c.emitDefineVar(sym)
+				}
+			} else {
+				c.loadSymbol(subjSym)
+				c.loadSymbol(kSym)
+				c.emit(code.OpIndex)
+				c.iterCount++
+				vSym := c.defineScopedVar(fmt.Sprintf("__match_hv_%d", c.iterCount), false)
+				c.emitDefineVar(vSym)
+				if err := c.compileMatchPattern(vSym, valExpr, failJumps); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+
+	default:
+		c.loadSymbol(subjSym)
+		if err := c.Compile(pattern); err != nil {
+			return err
+		}
+		c.emit(code.OpEqual)
+		*failJumps = append(*failJumps, c.emit(code.OpJumpNotTruthy, 9999))
+		return nil
+	}
+}
+
+func (c *Compiler) compileSeqMatchPattern(subjSym Symbol, typeName string, elements []ast.Expression, tok token.Token, failJumps *[]int) error {
+	if err := c.emitBuiltin("type"); err != nil {
+		return err
+	}
+	c.loadSymbol(subjSym)
+	c.emit(code.OpCall, 1)
+	c.emit(code.OpConstant, c.addConstant(&object.String{Value: typeName}))
+	c.emit(code.OpEqual)
+	*failJumps = append(*failJumps, c.emit(code.OpJumpNotTruthy, 9999))
+
+	spreadIdx := -1
+	for i, el := range elements {
+		if _, ok := el.(*ast.SpreadExpression); ok {
+			if spreadIdx != -1 {
+				return c.makeError(tok.Line, tok.Col, "multiple spread patterns are not allowed in a single sequence pattern")
+			}
+			spreadIdx = i
+		}
+	}
+
+	if err := c.emitBuiltin("len"); err != nil {
+		return err
+	}
+	c.loadSymbol(subjSym)
+	c.emit(code.OpCall, 1)
+	if spreadIdx == -1 {
+		c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(len(elements))}))
+		c.emit(code.OpEqual)
+	} else {
+		minLen := len(elements) - 1
+		c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(minLen)}))
+		c.emit(code.OpGreaterThanEqual)
+	}
+	*failJumps = append(*failJumps, c.emit(code.OpJumpNotTruthy, 9999))
+
+	for i, el := range elements {
+		if spreadIdx == -1 || i < spreadIdx {
+			if ident, ok := el.(*ast.Identifier); ok && ident.Value == "_" {
+				continue
+			}
+			c.loadSymbol(subjSym)
+			c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
+			c.emit(code.OpIndex)
+			if ident, ok := el.(*ast.Identifier); ok {
+				sym := c.defineScopedVar(ident.Value, false)
+				c.emitDefineVar(sym)
+			} else {
+				c.iterCount++
+				elSym := c.defineScopedVar(fmt.Sprintf("__match_el_%d", c.iterCount), false)
+				c.emitDefineVar(elSym)
+				if err := c.compileMatchPattern(elSym, el, failJumps); err != nil {
+					return err
+				}
+			}
+		} else if i == spreadIdx {
+			sp := el.(*ast.SpreadExpression)
+			if ident, ok := sp.Value.(*ast.Identifier); ok && ident.Value == "_" {
+				continue
+			}
+			tailCount := len(elements) - 1 - spreadIdx
+			if err := c.emitBuiltin("slice"); err != nil {
+				return err
+			}
+			c.loadSymbol(subjSym)
+			c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(spreadIdx)}))
+			if tailCount == 0 {
+				c.emit(code.OpNull)
+			} else {
+				if err := c.emitBuiltin("len"); err != nil {
+					return err
+				}
+				c.loadSymbol(subjSym)
+				c.emit(code.OpCall, 1)
+				c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(tailCount)}))
+				c.emit(code.OpSub)
+			}
+			c.emit(code.OpNull)
+			c.emit(code.OpCall, 4)
+
+			if ident, ok := sp.Value.(*ast.Identifier); ok {
+				sym := c.defineScopedVar(ident.Value, false)
+				c.emitDefineVar(sym)
+			} else if sp.Value != nil {
+				c.iterCount++
+				spSym := c.defineScopedVar(fmt.Sprintf("__match_sp_%d", c.iterCount), false)
+				c.emitDefineVar(spSym)
+				if err := c.compileMatchPattern(spSym, sp.Value, failJumps); err != nil {
+					return err
+				}
+			} else {
+				c.emit(code.OpPop)
+			}
+		} else {
+			if ident, ok := el.(*ast.Identifier); ok && ident.Value == "_" {
+				continue
+			}
+			fromEnd := len(elements) - i
+			c.loadSymbol(subjSym)
+			if err := c.emitBuiltin("len"); err != nil {
+				return err
+			}
+			c.loadSymbol(subjSym)
+			c.emit(code.OpCall, 1)
+			c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(fromEnd)}))
+			c.emit(code.OpSub)
+			c.emit(code.OpIndex)
+
+			if ident, ok := el.(*ast.Identifier); ok {
+				sym := c.defineScopedVar(ident.Value, false)
+				c.emitDefineVar(sym)
+			} else {
+				c.iterCount++
+				elSym := c.defineScopedVar(fmt.Sprintf("__match_el_%d", c.iterCount), false)
+				c.emitDefineVar(elSym)
+				if err := c.compileMatchPattern(elSym, el, failJumps); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func isPatternWithBindings(expr ast.Expression) bool {
 	switch e := expr.(type) {
 	case *ast.TupleLiteral:
 		for _, el := range e.Elements {
-			if _, ok := el.(*ast.Identifier); ok {
+			switch el.(type) {
+			case *ast.Identifier, *ast.SpreadExpression, *ast.HashLiteral:
 				return true
 			}
 			if isPatternWithBindings(el) {
@@ -1482,7 +1734,8 @@ func isPatternWithBindings(expr ast.Expression) bool {
 		}
 	case *ast.ArrayLiteral:
 		for _, el := range e.Elements {
-			if _, ok := el.(*ast.Identifier); ok {
+			switch el.(type) {
+			case *ast.Identifier, *ast.SpreadExpression, *ast.HashLiteral:
 				return true
 			}
 			if isPatternWithBindings(el) {

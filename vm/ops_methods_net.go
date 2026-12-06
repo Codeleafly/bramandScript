@@ -7,9 +7,31 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"bramandscript/object"
 )
+
+var httpRwLocks sync.Map // *object.HttpResponseWriter -> *sync.Mutex (deleted when handler returns)
+
+func withHttpRwLock(rw *object.HttpResponseWriter, fn func()) {
+	if val, ok := httpRwLocks.Load(rw); ok {
+		if mu, ok := val.(*sync.Mutex); ok {
+			mu.Lock()
+			defer mu.Unlock()
+		}
+	}
+	fn()
+}
+
+func isHttpRwWritten(rw *object.HttpResponseWriter) bool {
+	var written bool
+	withHttpRwLock(rw, func() {
+		written = rw.Written
+	})
+	return written
+}
 
 func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, error) {
 	switch {
@@ -68,7 +90,10 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 					if strObj, ok := args[0].(*object.String); ok {
 						data = []byte(strObj.Value)
 					} else if bytesObj, ok := args[0].(*object.Bytes); ok {
-						data = bytesObj.Value
+						bytesObj.Mu.RLock()
+						data = make([]byte, len(bytesObj.Value))
+						copy(data, bytesObj.Value)
+						bytesObj.Mu.RUnlock()
 					} else {
 						data = []byte(args[0].Inspect())
 					}
@@ -156,7 +181,10 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 					if strObj, ok := args[0].(*object.String); ok {
 						data = []byte(strObj.Value)
 					} else if bytesObj, ok := args[0].(*object.Bytes); ok {
-						data = bytesObj.Value
+						bytesObj.Mu.RLock()
+						data = make([]byte, len(bytesObj.Value))
+						copy(data, bytesObj.Value)
+						bytesObj.Mu.RUnlock()
 					} else {
 						data = []byte(args[0].Inspect())
 					}
@@ -198,7 +226,10 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 					if strObj, ok := args[0].(*object.String); ok {
 						data = []byte(strObj.Value)
 					} else if bytesObj, ok := args[0].(*object.Bytes); ok {
-						data = bytesObj.Value
+						bytesObj.Mu.RLock()
+						data = make([]byte, len(bytesObj.Value))
+						copy(data, bytesObj.Value)
+						bytesObj.Mu.RUnlock()
 					} else {
 						data = []byte(args[0].Inspect())
 					}
@@ -394,135 +425,171 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 				},
 			})
 		case "listen":
-			return true, vm.push(&object.Builtin{
-				Fn: func(args ...object.Object) object.Object {
-					if err := CheckPermission(PermNet); err != nil {
-						return &object.Error{Message: err.Error(), Fatal: true}
-					}
-					if len(args) < 1 {
-						return &object.Error{Message: "listen requires at least 1 argument (port or addr)"}
-					}
-					addr := "127.0.0.1:8080"
-					if strObj, ok := args[0].(*object.String); ok {
-						addr = strObj.Value
-					} else if intObj, ok := args[0].(*object.Integer); ok {
-						addr = fmt.Sprintf("127.0.0.1:%d", intObj.Value)
-					}
-					l, err := net.Listen("tcp", addr)
-					if err != nil {
-						return &object.Error{Message: err.Error()}
-					}
-					s.Listener = l
+			listenImpl := func(callerVM *VM, args ...object.Object) object.Object {
+				if callerVM == nil {
+					callerVM = vm
+				}
+				runnerVM := callerVM.SnapshotExecutionContext()
+				if err := runnerVM.CheckPermission(PermNet); err != nil {
+					return &object.Error{Message: err.Error(), Fatal: true}
+				}
+				if len(args) < 1 {
+					return &object.Error{Message: "listen requires at least 1 argument (port or addr)"}
+				}
+				addr := "127.0.0.1:8080"
+				if strObj, ok := args[0].(*object.String); ok {
+					addr = strObj.Value
+				} else if intObj, ok := args[0].(*object.Integer); ok {
+					addr = fmt.Sprintf("127.0.0.1:%d", intObj.Value)
+				}
+				l, err := net.Listen("tcp", addr)
+				if err != nil {
+					return &object.Error{Message: err.Error()}
+				}
+				s.Mu.Lock()
+				s.Listener = l
+				s.Mu.Unlock()
 
-					handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						s.Mu.RLock()
-						for prefix, dir := range s.StaticDirs {
-							if strings.HasPrefix(r.URL.Path, prefix) {
-								s.Mu.RUnlock()
-								http.StripPrefix(prefix, http.FileServer(http.Dir(dir))).ServeHTTP(w, r)
-								return
-							}
-						}
-						s.Mu.RUnlock()
-
-						bodyBytes, _ := io.ReadAll(r.Body)
-						bodyStr := string(bodyBytes)
-
-						reqPairs := make(map[object.HashKey]object.HashPair)
-						setStr := func(k, v string) {
-							kObj := &object.String{Value: k}
-							reqPairs[kObj.HashKey()] = object.HashPair{Key: kObj, Value: &object.String{Value: v}}
-						}
-						setStr("method", r.Method)
-						setStr("path", r.URL.Path)
-						setStr("body", bodyStr)
-
-						qPairs := make(map[object.HashKey]object.HashPair)
-						for qk, qvs := range r.URL.Query() {
-							if len(qvs) > 0 {
-								kObj := &object.String{Value: qk}
-								qPairs[kObj.HashKey()] = object.HashPair{Key: kObj, Value: &object.String{Value: qvs[0]}}
-							}
-						}
-						qKey := &object.String{Value: "query"}
-						reqPairs[qKey.HashKey()] = object.HashPair{Key: qKey, Value: &object.Hash{Pairs: qPairs}}
-
-						hdrPairs := make(map[object.HashKey]object.HashPair)
-						for hk, hvs := range r.Header {
-							if len(hvs) > 0 {
-								kObj := &object.String{Value: hk}
-								hdrPairs[kObj.HashKey()] = object.HashPair{Key: kObj, Value: &object.String{Value: hvs[0]}}
-							}
-						}
-						hKey := &object.String{Value: "headers"}
-						reqPairs[hKey.HashKey()] = object.HashPair{Key: hKey, Value: &object.Hash{Pairs: hdrPairs}}
-
-						jsonKey := &object.String{Value: "json"}
-						reqPairs[jsonKey.HashKey()] = object.HashPair{
-							Key: jsonKey,
-							Value: &object.Builtin{
-								Fn: func(a ...object.Object) object.Object {
-									var v interface{}
-									if err := json.Unmarshal([]byte(bodyStr), &v); err != nil {
-										return &object.Error{Message: fmt.Sprintf("invalid JSON: %s", err)}
-									}
-									return nativeToBramandObject(v)
-								},
-							},
-						}
-
-						reqObj := &object.Hash{Pairs: reqPairs}
-						rwObj := &object.HttpResponseWriter{W: w}
-
-						// Middlewares
-						s.Mu.RLock()
-						mws := make([]object.Object, len(s.Middlewares))
-						copy(mws, s.Middlewares)
-						s.Mu.RUnlock()
-
-						for _, mw := range mws {
-							_, err := ExecuteCallable(mw, reqObj, rwObj)
-							if err != nil {
-								http.Error(w, err.Error(), 500)
-								return
-							}
-							if rwObj.Written {
-								return
-							}
-						}
-
-						s.Mu.RLock()
-						mRoutes := s.Routes[r.Method]
-						var routeHandler object.Object
-						if mRoutes != nil {
-							routeHandler = mRoutes[r.URL.Path]
-						}
-						s.Mu.RUnlock()
-
-						if routeHandler != nil {
-							_, err := ExecuteCallable(routeHandler, reqObj, rwObj)
-							if err != nil {
-								http.Error(w, err.Error(), 500)
-								return
-							}
-							if !rwObj.Written {
-								_ = rwObj.Send(nil)
-							}
+				const maxHTTPBodyBytes = 32 << 20 // 32 MB
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					s.Mu.RLock()
+					for prefix, dir := range s.StaticDirs {
+						if strings.HasPrefix(r.URL.Path, prefix) {
+							s.Mu.RUnlock()
+							http.StripPrefix(prefix, http.FileServer(http.Dir(dir))).ServeHTTP(w, r)
 							return
 						}
-
-						http.NotFound(w, r)
-					})
-
-					s.Server = &http.Server{Handler: handler}
-					go func() {
-						_ = s.Server.Serve(l)
-					}()
-
-					if len(args) >= 2 {
-						_, _ = ExecuteCallable(args[1])
 					}
-					return left
+					s.Mu.RUnlock()
+
+					bodyBytes, readErr := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes+1))
+					if readErr != nil {
+						http.Error(w, "failed to read request body", http.StatusBadRequest)
+						return
+					}
+					if len(bodyBytes) > maxHTTPBodyBytes {
+						http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+						return
+					}
+					bodyStr := string(bodyBytes)
+
+					reqPairs := make(map[object.HashKey]object.HashPair)
+					setStr := func(k, v string) {
+						kObj := &object.String{Value: k}
+						reqPairs[kObj.HashKey()] = object.HashPair{Key: kObj, Value: &object.String{Value: v}}
+					}
+					setStr("method", r.Method)
+					setStr("path", r.URL.Path)
+					setStr("body", bodyStr)
+
+					qPairs := make(map[object.HashKey]object.HashPair)
+					for qk, qvs := range r.URL.Query() {
+						if len(qvs) > 0 {
+							kObj := &object.String{Value: qk}
+							qPairs[kObj.HashKey()] = object.HashPair{Key: kObj, Value: &object.String{Value: qvs[0]}}
+						}
+					}
+					qKey := &object.String{Value: "query"}
+					reqPairs[qKey.HashKey()] = object.HashPair{Key: qKey, Value: &object.Hash{Pairs: qPairs}}
+
+					hdrPairs := make(map[object.HashKey]object.HashPair)
+					for hk, hvs := range r.Header {
+						if len(hvs) > 0 {
+							kObj := &object.String{Value: hk}
+							hdrPairs[kObj.HashKey()] = object.HashPair{Key: kObj, Value: &object.String{Value: hvs[0]}}
+						}
+					}
+					hKey := &object.String{Value: "headers"}
+					reqPairs[hKey.HashKey()] = object.HashPair{Key: hKey, Value: &object.Hash{Pairs: hdrPairs}}
+
+					jsonKey := &object.String{Value: "json"}
+					reqPairs[jsonKey.HashKey()] = object.HashPair{
+						Key: jsonKey,
+						Value: &object.Builtin{
+							Fn: func(a ...object.Object) object.Object {
+								var v interface{}
+								if err := json.Unmarshal([]byte(bodyStr), &v); err != nil {
+									return &object.Error{Message: fmt.Sprintf("invalid JSON: %s", err)}
+								}
+								return nativeToBramandObject(v)
+							},
+						},
+					}
+
+					reqObj := &object.Hash{Pairs: reqPairs}
+					rwObj := &object.HttpResponseWriter{W: w}
+					httpRwLocks.Store(rwObj, &sync.Mutex{})
+					defer httpRwLocks.Delete(rwObj)
+
+					// Middlewares
+					s.Mu.RLock()
+					mws := make([]object.Object, len(s.Middlewares))
+					copy(mws, s.Middlewares)
+					s.Mu.RUnlock()
+
+					for _, mw := range mws {
+						_, err := runnerVM.ExecuteCallable(mw, reqObj, rwObj)
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+							return
+						}
+						if isHttpRwWritten(rwObj) {
+							return
+						}
+					}
+
+					s.Mu.RLock()
+					mRoutes := s.Routes[r.Method]
+					var routeHandler object.Object
+					if mRoutes != nil {
+						routeHandler = mRoutes[r.URL.Path]
+					}
+					s.Mu.RUnlock()
+
+					if routeHandler != nil {
+						_, err := runnerVM.ExecuteCallable(routeHandler, reqObj, rwObj)
+						if err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+							return
+						}
+						if !isHttpRwWritten(rwObj) {
+							withHttpRwLock(rwObj, func() {
+								_ = rwObj.Send(nil)
+							})
+						}
+						return
+					}
+
+					http.NotFound(w, r)
+				})
+
+				srv := &http.Server{
+					Handler:           handler,
+					MaxHeaderBytes:    1 << 20, // 1 MB
+					ReadHeaderTimeout: 10 * time.Second,
+					ReadTimeout:       30 * time.Second,
+					WriteTimeout:      30 * time.Second,
+					IdleTimeout:       120 * time.Second,
+				}
+				s.Mu.Lock()
+				s.Server = srv
+				s.Mu.Unlock()
+				go func() {
+					_ = srv.Serve(l)
+				}()
+
+				if len(args) >= 2 {
+					_, _ = runnerVM.ExecuteCallable(args[1])
+				}
+				return left
+			}
+			return true, vm.push(&object.Builtin{
+				Fn: func(args ...object.Object) object.Object {
+					return listenImpl(vm, args...)
+				},
+				FnVM: func(vmCtx any, args ...object.Object) object.Object {
+					callerVM, _ := vmCtx.(*VM)
+					return listenImpl(callerVM, args...)
 				},
 			})
 		case "close":
@@ -553,7 +620,11 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 							data = []byte(args[0].Inspect())
 						}
 					}
-					if err := rw.Send(data); err != nil {
+					var err error
+					withHttpRwLock(rw, func() {
+						err = rw.Send(data)
+					})
+					if err != nil {
 						return &object.Error{Message: err.Error()}
 					}
 					return Null
@@ -565,13 +636,16 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 					if len(args) != 1 {
 						return &object.Error{Message: "json requires 1 argument"}
 					}
-					rw.SetHeader("Content-Type", "application/json")
 					native := bramandObjectToNative(args[0])
 					data, err := json.Marshal(native)
 					if err != nil {
 						return &object.Error{Message: err.Error()}
 					}
-					if err := rw.Send(data); err != nil {
+					withHttpRwLock(rw, func() {
+						rw.SetHeader("Content-Type", "application/json")
+						err = rw.Send(data)
+					})
+					if err != nil {
 						return &object.Error{Message: err.Error()}
 					}
 					return Null
@@ -584,7 +658,9 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 						return &object.Error{Message: "status requires 1 argument"}
 					}
 					if intObj, ok := args[0].(*object.Integer); ok {
-						rw.SendStatus(int(intObj.Value))
+						withHttpRwLock(rw, func() {
+							rw.SendStatus(int(intObj.Value))
+						})
 					}
 					return left
 				},
@@ -600,7 +676,9 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 					if !ok1 || !ok2 {
 						return &object.Error{Message: "header key and value must be strings"}
 					}
-					rw.SetHeader(kObj.Value, vObj.Value)
+					withHttpRwLock(rw, func() {
+						rw.SetHeader(kObj.Value, vObj.Value)
+					})
 					return left
 				},
 			})
@@ -620,9 +698,11 @@ func (vm *VM) executeNetMethod(left object.Object, index object.Object) (bool, e
 							code = int(intObj.Value)
 						}
 					}
-					rw.SendStatus(code)
-					rw.SetHeader("Location", urlStr)
-					_ = rw.Send(nil)
+					withHttpRwLock(rw, func() {
+						rw.SetHeader("Location", urlStr)
+						rw.SendStatus(code)
+						_ = rw.Send(nil)
+					})
 					return Null
 				},
 			})

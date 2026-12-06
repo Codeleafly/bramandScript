@@ -18,17 +18,282 @@ type FormatOptions struct {
 	Diff  bool
 }
 
+// scanStringTokenStart checks if s[i:] starts a string literal ("...", `...`, or f"...").
+// Returns (isStringStart, prefixLen, quoteChar, isFormat).
+func scanStringTokenStart(s string, i int) (bool, int, byte, bool) {
+	if i >= len(s) {
+		return false, 0, 0, false
+	}
+	ch := s[i]
+	if ch == '"' {
+		return true, 1, '"', false
+	}
+	if ch == '`' {
+		return true, 1, '`', true
+	}
+	if (ch == 'f' || ch == 'F') && i+1 < len(s) && s[i+1] == '"' {
+		if i == 0 || !isWordChar(s[i-1]) {
+			return true, 2, '"', true
+		}
+	}
+	return false, 0, 0, false
+}
+
+// scanStringTokenEnd scans a complete string/format-string token starting at s[start].
+// Returns (endOffset, closed). If closed is false, endOffset == len(s).
+func scanStringTokenEnd(s string, start int) (int, bool) {
+	ok, prefixLen, quote, isFormat := scanStringTokenStart(s, start)
+	if !ok {
+		return start, true
+	}
+	i := start + prefixLen
+	return scanStringBodyEnd(s, i, quote, isFormat, 0)
+}
+
+func scanStringBodyEnd(s string, i int, quote byte, isFormat bool, braceDepth int) (int, bool) {
+	n := len(s)
+	for i < n {
+		ch := s[i]
+		if ch == '\\' {
+			if i+1 < n {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if braceDepth == 0 && ch == quote {
+			return i + 1, true
+		}
+		if isFormat {
+			if braceDepth == 0 {
+				if ch == '{' && i+1 < n && s[i+1] == '{' {
+					i += 2
+					continue
+				}
+				if ch == '}' && i+1 < n && s[i+1] == '}' {
+					i += 2
+					continue
+				}
+				if ch == '{' {
+					braceDepth = 1
+					i++
+					continue
+				}
+			} else {
+				if ok, _, _, _ := scanStringTokenStart(s, i); ok {
+					nextI, closed := scanStringTokenEnd(s, i)
+					i = nextI
+					if !closed {
+						return n, false
+					}
+					continue
+				}
+				if ch == '{' {
+					braceDepth++
+				} else if ch == '}' {
+					braceDepth--
+				}
+			}
+		}
+		i++
+	}
+	return n, false
+}
+
+type multilineStrState struct {
+	active     bool
+	quote      byte
+	isFormat   bool
+	braceDepth int
+}
+
+// advanceMultilineStr scans s from index 0 while inside an already-open multiline string.
+// Returns (endIdxAfterClosingQuote, closed).
+func (st *multilineStrState) advance(s string) (int, bool) {
+	n := len(s)
+	i := 0
+	for i < n {
+		ch := s[i]
+		if ch == '\\' {
+			if i+1 < n {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if st.braceDepth == 0 && ch == st.quote {
+			st.active = false
+			return i + 1, true
+		}
+		if st.isFormat {
+			if st.braceDepth == 0 {
+				if ch == '{' && i+1 < n && s[i+1] == '{' {
+					i += 2
+					continue
+				}
+				if ch == '}' && i+1 < n && s[i+1] == '}' {
+					i += 2
+					continue
+				}
+				if ch == '{' {
+					st.braceDepth = 1
+					i++
+					continue
+				}
+			} else {
+				if ok, _, _, _ := scanStringTokenStart(s, i); ok {
+					nextI, closed := scanStringTokenEnd(s, i)
+					i = nextI
+					if !closed {
+						return n, false
+					}
+					continue
+				}
+				if ch == '{' {
+					st.braceDepth++
+				} else if ch == '}' {
+					st.braceDepth--
+				}
+			}
+		}
+		i++
+	}
+	return n, false
+}
+
+func findUnclosedStringStart(s string) (int, byte, bool, int, bool) {
+	n := len(s)
+	for i := 0; i < n; {
+		ch := s[i]
+		if ch == '/' && i+1 < n && s[i+1] == '/' {
+			break
+		}
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			end := strings.Index(s[i+2:], "*/")
+			if end == -1 {
+				break
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		if ok, prefixLen, quote, isFormat := scanStringTokenStart(s, i); ok {
+			end, closed := scanStringTokenEnd(s, i)
+			if !closed {
+				// Compute ending braceDepth for multi-line format strings
+				depth := 0
+				if isFormat {
+					depth = computeFormatBraceDepth(s[i+prefixLen:], quote)
+				}
+				return i, quote, isFormat, depth, true
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	return -1, 0, false, 0, false
+}
+
+func computeFormatBraceDepth(s string, quote byte) int {
+	depth := 0
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch == '\\' {
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if depth == 0 && ch == quote {
+			return 0
+		}
+		if depth == 0 {
+			if ch == '{' && i+1 < len(s) && s[i+1] == '{' {
+				i += 2
+				continue
+			}
+			if ch == '}' && i+1 < len(s) && s[i+1] == '}' {
+				i += 2
+				continue
+			}
+			if ch == '{' {
+				depth = 1
+				i++
+				continue
+			}
+		} else {
+			if ok, _, _, _ := scanStringTokenStart(s, i); ok {
+				nextI, closed := scanStringTokenEnd(s, i)
+				i = nextI
+				if !closed {
+					return depth
+				}
+				continue
+			}
+			if ch == '{' {
+				depth++
+			} else if ch == '}' {
+				depth--
+			}
+		}
+		i++
+	}
+	return depth
+}
+
 // Format formats the provided BramandScript source code canonically.
 func Format(source string) (string, error) {
-	lines := strings.Split(source, "\n")
+	normalized := strings.ReplaceAll(source, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
 	var formattedLines []string
 
 	indentLevel := 0
 	indentStr := "    "
 	inBlockComment := false
 	prevLineWasBlank := false
+	strState := multilineStrState{}
+	delimStack := []byte{0}
+	ternaryStack := []int{0}
 
-	for _, rawLine := range lines {
+	for lineIdx, rawLine := range lines {
+		// Inside a multi-line string literal (outside interpolated expressions):
+		// preserve contents verbatim without trimming or formatting.
+		if strState.active {
+			prevLineWasBlank = false
+			closeEnd, closed := strState.advance(rawLine)
+			if !closed {
+				formattedLines = append(formattedLines, rawLine)
+				continue
+			}
+			strPart := rawLine[:closeEnd]
+			rest := rawLine[closeEnd:]
+			if strings.TrimSpace(rest) == "" {
+				formattedLines = append(formattedLines, strPart)
+			} else {
+				formattedRest, openedComment, _ := formatLineWithContext(strings.TrimSpace(rest), lines, lineIdx+1, &delimStack, &ternaryStack)
+				if openedComment {
+					inBlockComment = true
+				}
+				if strings.HasPrefix(formattedRest, ";") || strings.HasPrefix(formattedRest, ",") ||
+					strings.HasPrefix(formattedRest, ")") || strings.HasPrefix(formattedRest, "]") ||
+					strings.HasPrefix(formattedRest, "}") || strings.HasPrefix(formattedRest, ".") ||
+					strings.HasPrefix(formattedRest, "?.") || strings.HasPrefix(formattedRest, "?") {
+					formattedLines = append(formattedLines, strPart+formattedRest)
+				} else {
+					formattedLines = append(formattedLines, strPart+" "+formattedRest)
+				}
+				indentLevel += countNetOpen(rest)
+				if indentLevel < 0 {
+					indentLevel = 0
+				}
+			}
+			continue
+		}
+
 		trimmed := strings.TrimSpace(rawLine)
 
 		// Handle empty lines
@@ -41,21 +306,46 @@ func Format(source string) (string, error) {
 		}
 		prevLineWasBlank = false
 
-		// Handle block comments
+		// Handle ongoing block comment
 		if inBlockComment {
-			formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+trimmed)
-			if strings.Contains(trimmed, "*/") {
-				inBlockComment = false
+			endIdx := strings.Index(trimmed, "*/")
+			if endIdx == -1 {
+				formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+trimmed)
+				continue
+			}
+			inBlockComment = false
+			commentPrefix := trimmed[:endIdx+2]
+			after := strings.TrimSpace(trimmed[endIdx+2:])
+			if after == "" {
+				formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+commentPrefix)
+				continue
+			}
+			formattedAfter, openedComment, _ := formatLineWithContext(after, lines, lineIdx+1, &delimStack, &ternaryStack)
+			if openedComment {
+				inBlockComment = true
+			}
+			formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+commentPrefix+" "+formattedAfter)
+			indentLevel += countNetOpen(after)
+			if indentLevel < 0 {
+				indentLevel = 0
 			}
 			continue
 		}
+
+		// Handle full-line block comment start
 		if strings.HasPrefix(trimmed, "/*") {
-			inBlockComment = true
-			formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+trimmed)
-			if strings.Contains(trimmed, "*/") {
-				inBlockComment = false
+			endIdx := strings.Index(trimmed[2:], "*/")
+			if endIdx == -1 {
+				inBlockComment = true
+				formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+trimmed)
+				continue
 			}
-			continue
+			after := strings.TrimSpace(trimmed[2+endIdx+2:])
+			if after == "" {
+				formattedLines = append(formattedLines, strings.Repeat(indentStr, indentLevel)+trimmed)
+				continue
+			}
+			// Comment followed by code on same line: fall through to line formatter
 		}
 
 		// Handle single line comments
@@ -80,8 +370,38 @@ func Format(source string) (string, error) {
 			currentIndent = 0
 		}
 
+		// Check if this line starts an unclosed multi-line string
+		if openStrIdx, q, isFmt, bDepth, hasUnclosed := findUnclosedStringStart(trimmed); hasUnclosed {
+			beforeStr := strings.TrimSpace(trimmed[:openStrIdx])
+			strStartPart := trimmed[openStrIdx:]
+			formattedBefore := ""
+			if beforeStr != "" {
+				formattedBefore, _, _ = formatLineWithContext(beforeStr, lines, lineIdx+1, &delimStack, &ternaryStack)
+				if !strings.HasSuffix(formattedBefore, "(") && !strings.HasSuffix(formattedBefore, "[") && !strings.HasSuffix(formattedBefore, "{") {
+					formattedBefore += " "
+				}
+			}
+			formattedLines = append(formattedLines, strings.Repeat(indentStr, currentIndent)+formattedBefore+strStartPart)
+			strState = multilineStrState{
+				active:     true,
+				quote:      q,
+				isFormat:   isFmt,
+				braceDepth: bDepth,
+			}
+			if beforeStr != "" {
+				indentLevel += countNetOpen(beforeStr)
+				if indentLevel < 0 {
+					indentLevel = 0
+				}
+			}
+			continue
+		}
+
 		// Format line content
-		formattedContent := formatLineContent(trimmed)
+		formattedContent, openedComment, netOpen := formatLineWithContext(trimmed, lines, lineIdx+1, &delimStack, &ternaryStack)
+		if openedComment {
+			inBlockComment = true
+		}
 
 		// Combine closing brace and else/catch/finally if applicable
 		if strings.HasPrefix(formattedContent, "} else") || strings.HasPrefix(formattedContent, "} catch") || strings.HasPrefix(formattedContent, "} finally") {
@@ -94,8 +414,6 @@ func Format(source string) (string, error) {
 		lineWithIndent := strings.Repeat(indentStr, currentIndent) + formattedContent
 		formattedLines = append(formattedLines, lineWithIndent)
 
-		// Adjust indentLevel for next lines based on net braces/brackets
-		netOpen := countNetOpen(trimmed)
 		indentLevel += netOpen
 		if indentLevel < 0 {
 			indentLevel = 0
@@ -118,48 +436,33 @@ func Format(source string) (string, error) {
 	return result, nil
 }
 
-func isQuoteEscaped(s string, i int) bool {
-	count := 0
-	for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
-		count++
-	}
-	return count%2 == 1
-}
-
 func countNetOpen(line string) int {
 	net := 0
-	inString := false
-	var strQuote byte = 0
-
-	for i := 0; i < len(line); i++ {
+	for i := 0; i < len(line); {
 		ch := line[i]
-
-		// Check for inline comment start
-		if !inString && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
 			break
 		}
-
-		// Handle string literals
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(line, i) {
-			if !inString {
-				inString = true
-				strQuote = ch
-			} else if strQuote == ch {
-				inString = false
+		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			end := strings.Index(line[i+2:], "*/")
+			if end == -1 {
+				break
 			}
+			i = i + 2 + end + 2
 			continue
 		}
-
-		if inString {
+		if ok, _, _, _ := scanStringTokenStart(line, i); ok {
+			end, _ := scanStringTokenEnd(line, i)
+			i = end
 			continue
 		}
-
 		switch ch {
 		case '{', '[', '(':
 			net++
 		case '}', ']', ')':
 			net--
 		}
+		i++
 	}
 	return net
 }
@@ -175,52 +478,161 @@ func formatComment(comment string) string {
 }
 
 func formatLineContent(line string) string {
-	// If line has trailing single-line comment, preserve it
+	delimStack := []byte{0}
+	ternaryStack := []int{0}
+	out, _, _ := formatLineWithContext(line, nil, 0, &delimStack, &ternaryStack)
+	return out
+}
+
+func formatLineWithContext(line string, allLines []string, nextLineIdx int, delimStack *[]byte, ternaryStack *[]int) (string, bool, int) {
 	codePart := line
 	commentPart := ""
+	openedBlockComment := false
 
-	inStr := false
-	var q byte
-	for i := 0; i < len(line); i++ {
+	for i := 0; i < len(line); {
 		ch := line[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(line, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
-			}
+		if ok, _, _, _ := scanStringTokenStart(line, i); ok {
+			end, _ := scanStringTokenEnd(line, i)
+			i = end
 			continue
 		}
-		if !inStr && ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
 			codePart = strings.TrimSpace(line[:i])
-			commentPart = "  " + formatComment(strings.TrimSpace(line[i:]))
+			commentPart = formatComment(strings.TrimSpace(line[i:]))
+			if codePart != "" {
+				commentPart = "  " + commentPart
+			}
 			break
 		}
+		if ch == '/' && i+1 < len(line) && line[i+1] == '*' {
+			end := strings.Index(line[i+2:], "*/")
+			if end == -1 {
+				// Unclosed block comment starting on this line
+				codePart = strings.TrimSpace(line[:i])
+				commentPart = strings.TrimSpace(line[i:])
+				if codePart != "" {
+					commentPart = " " + commentPart
+				}
+				openedBlockComment = true
+				break
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		i++
 	}
 
-	formattedCode := formatCodeTokens(codePart)
-	return formattedCode + commentPart
+	netOpen := countNetOpen(codePart)
+	formattedCode := formatCodeTokensWithContext(codePart, allLines, nextLineIdx, delimStack, ternaryStack)
+	return formattedCode + commentPart, openedBlockComment, netOpen
+}
+
+func isTernaryConsequenceStartChar(ch byte, rest string) bool {
+	switch ch {
+	case 0, ':', ';', ',', ')', ']', '}', '+', '*', '/', '%', '=', '<', '>', '&', '|', '^', '.':
+		return false
+	}
+	// Check statement boundary keywords
+	if isWordChar(ch) {
+		end := 0
+		for end < len(rest) && isWordChar(rest[end]) {
+			end++
+		}
+		word := rest[:end]
+		switch word {
+		case "let", "const", "return", "while", "for", "import", "struct", "enum",
+			"break", "continue", "try", "catch", "finally", "throw", "defer",
+			"case", "default", "else":
+			return false
+		}
+	}
+	return true
+}
+
+func isAmbiguousTernaryStarterChar(ch byte, rest string) bool {
+	if ch == '-' || ch == '(' || ch == '[' {
+		return true
+	}
+	if ch == '<' && len(rest) > 1 && rest[1] == '-' {
+		return true
+	}
+	return false
 }
 
 func hasTernaryColonAheadInCode(code string, start int) bool {
-	depth := 0
-	qCount := 0
-	inStr := false
-	var q byte
+	return hasTernaryColonAheadMulti(code, start, 0, nil, 0)
+}
 
-	for i := start; i < len(code); i++ {
-		ch := code[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(code, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+func hasTernaryColonAheadMulti(code string, start int, ternaryDepth int, allLines []string, nextLineIdx int) bool {
+	full := code
+	if nextLineIdx < len(allLines) {
+		var sb strings.Builder
+		sb.WriteString(code)
+		for idx := nextLineIdx; idx < len(allLines); idx++ {
+			sb.WriteByte('\n')
+			sb.WriteString(allLines[idx])
+		}
+		full = sb.String()
+	}
+
+	nextNonSpace := func(pos int) (byte, int) {
+		for pos < len(full) {
+			c := full[pos]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				pos++
+				continue
 			}
+			if c == '/' && pos+1 < len(full) && full[pos+1] == '/' {
+				nl := strings.IndexByte(full[pos:], '\n')
+				if nl == -1 {
+					return 0, len(full)
+				}
+				pos += nl + 1
+				continue
+			}
+			if c == '/' && pos+1 < len(full) && full[pos+1] == '*' {
+				end := strings.Index(full[pos+2:], "*/")
+				if end == -1 {
+					return 0, len(full)
+				}
+				pos = pos + 2 + end + 2
+				continue
+			}
+			return c, pos
+		}
+		return 0, len(full)
+	}
+
+	firstCh, firstPos := nextNonSpace(start)
+	if !isTernaryConsequenceStartChar(firstCh, full[firstPos:]) {
+		return false
+	}
+
+	isSelfAmbiguous := isAmbiguousTernaryStarterChar(firstCh, full[firstPos:])
+	depth := 0
+	neededColons := 1 + ternaryDepth
+
+	for i := firstPos; i < len(full); {
+		ch := full[i]
+		if ch == '/' && i+1 < len(full) && full[i+1] == '/' {
+			nl := strings.IndexByte(full[i:], '\n')
+			if nl == -1 {
+				break
+			}
+			i += nl + 1
 			continue
 		}
-		if inStr {
+		if ch == '/' && i+1 < len(full) && full[i+1] == '*' {
+			end := strings.Index(full[i+2:], "*/")
+			if end == -1 {
+				break
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		if ok, _, _, _ := scanStringTokenStart(full, i); ok {
+			end, _ := scanStringTokenEnd(full, i)
+			i = end
 			continue
 		}
 		if ch == ';' {
@@ -236,43 +648,63 @@ func hasTernaryColonAheadInCode(code string, start int) bool {
 		} else if depth == 0 {
 			if ch == ',' {
 				return false
+			} else if isWordChar(ch) && (i == 0 || !isWordChar(full[i-1])) {
+				end := i
+				for end < len(full) && isWordChar(full[end]) {
+					end++
+				}
+				word := full[i:end]
+				switch word {
+				case "let", "const", "return", "while", "for", "import", "struct", "enum",
+					"break", "continue", "try", "catch", "finally", "throw", "defer",
+					"case", "default", "else":
+					return false
+				}
+				i = end
+				continue
 			} else if ch == '?' {
-				// Ignore '??', '??=', '?.'
 				next := byte(0)
-				if i+1 < len(code) {
-					next = code[i+1]
+				if i+1 < len(full) {
+					next = full[i+1]
 				}
 				if next == '?' || next == '.' {
-					i++
+					i += 2
 					continue
 				}
-				qCount++
+				nCh, nPos := nextNonSpace(i + 1)
+				if isTernaryConsequenceStartChar(nCh, full[nPos:]) {
+					if isSelfAmbiguous || !isAmbiguousTernaryStarterChar(nCh, full[nPos:]) {
+						neededColons++
+					}
+				}
 			} else if ch == ':' {
-				if i+1 < len(code) && code[i+1] == ':' {
-					i++
+				if i+1 < len(full) && full[i+1] == ':' {
+					i += 2
 					continue
 				}
-				if qCount > 0 {
-					qCount--
-				} else {
+				neededColons--
+				if neededColons == 0 {
 					return true
 				}
 			}
 		}
+		i++
 	}
 	return false
 }
 
 func formatCodeTokens(code string) string {
+	delimStack := []byte{0}
+	ternaryStack := []int{0}
+	return formatCodeTokensWithContext(code, nil, 0, &delimStack, &ternaryStack)
+}
+
+func formatCodeTokensWithContext(code string, allLines []string, nextLineIdx int, delimStack *[]byte, ternaryStack *[]int) string {
 	if code == "" {
 		return ""
 	}
 
 	var buf bytes.Buffer
-	inStr := false
-	var q byte
-	delimStack := []byte{0}
-	ternaryStack := []int{0}
 
 	trimBufRightSpaces := func() {
 		s := buf.String()
@@ -285,31 +717,42 @@ func formatCodeTokens(code string) string {
 	for i := 0; i < len(code); i++ {
 		ch := code[i]
 
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(code, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+		if ch == '/' && i+1 < len(code) && code[i+1] == '*' {
+			end := strings.Index(code[i+2:], "*/")
+			if end != -1 {
+				endIdx := i + 2 + end + 2
+				if buf.Len() > 0 {
+					s := buf.String()
+					if s[len(s)-1] != ' ' && s[len(s)-1] != '(' && s[len(s)-1] != '[' && s[len(s)-1] != '{' {
+						buf.WriteByte(' ')
+					}
+				}
+				buf.WriteString(code[i:endIdx])
+				if endIdx < len(code) && code[endIdx] != ' ' && code[endIdx] != ';' && code[endIdx] != ',' &&
+					code[endIdx] != ')' && code[endIdx] != ']' && code[endIdx] != '}' {
+					buf.WriteByte(' ')
+				}
+				i = endIdx - 1
+				continue
 			}
-			buf.WriteByte(ch)
-			continue
 		}
 
-		if inStr {
-			buf.WriteByte(ch)
+		if ok, _, _, _ := scanStringTokenStart(code, i); ok {
+			end, _ := scanStringTokenEnd(code, i)
+			buf.WriteString(code[i:end])
+			i = end - 1
 			continue
 		}
 
 		switch ch {
 		case '(', '[', '{':
-			delimStack = append(delimStack, ch)
-			ternaryStack = append(ternaryStack, 0)
+			*delimStack = append(*delimStack, ch)
+			*ternaryStack = append(*ternaryStack, 0)
 			buf.WriteByte(ch)
 		case ')', ']', '}':
-			if len(delimStack) > 1 {
-				delimStack = delimStack[:len(delimStack)-1]
-				ternaryStack = ternaryStack[:len(ternaryStack)-1]
+			if len(*delimStack) > 1 {
+				*delimStack = (*delimStack)[:len(*delimStack)-1]
+				*ternaryStack = (*ternaryStack)[:len(*ternaryStack)-1]
 			}
 			buf.WriteByte(ch)
 		case ',':
@@ -334,10 +777,13 @@ func formatCodeTokens(code string) string {
 			}
 			if prev == '?' || next == '?' || next == '.' || next == '=' {
 				buf.WriteByte(ch)
-			} else if hasTernaryColonAheadInCode(code, i+1) {
+			} else if hasTernaryColonAheadMulti(code, i+1, (*ternaryStack)[len(*ternaryStack)-1], allLines, nextLineIdx) {
 				trimBufRightSpaces()
-				buf.WriteString(" ? ")
-				ternaryStack[len(ternaryStack)-1]++
+				if buf.Len() > 0 {
+					buf.WriteByte(' ')
+				}
+				buf.WriteString("? ")
+				(*ternaryStack)[len(*ternaryStack)-1]++
 				for i+1 < len(code) && code[i+1] == ' ' {
 					i++
 				}
@@ -353,11 +799,14 @@ func formatCodeTokens(code string) string {
 				i++
 				continue
 			}
-			topTernaries := &ternaryStack[len(ternaryStack)-1]
-			topDelim := delimStack[len(delimStack)-1]
+			topTernaries := &(*ternaryStack)[len(*ternaryStack)-1]
+			topDelim := (*delimStack)[len(*delimStack)-1]
 			if *topTernaries > 0 {
 				*topTernaries--
-				buf.WriteString(" : ")
+				if buf.Len() > 0 {
+					buf.WriteByte(' ')
+				}
+				buf.WriteString(": ")
 				for i+1 < len(code) && code[i+1] == ' ' {
 					i++
 				}
@@ -389,12 +838,12 @@ func formatCodeTokens(code string) string {
 	}
 
 	// Single-char binary operators (note '?' and ':' are already handled contextually above)
-	singleOps := []string{"=", "+", "*", "/", "%", "<", ">", "&", "|", "^"}
+	singleOps := []string{"=", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^"}
 	for _, op := range singleOps {
 		res = normalizeSingleOpSpacing(res, op)
 	}
 
-	// Clean duplicate spaces outside strings
+	// Clean duplicate spaces outside strings and comments
 	res = cleanDuplicateSpacesOutsideStrings(res)
 	res = cleanParenBracketSpacing(res)
 	res = normalizeKeywordSpacing(res)
@@ -408,37 +857,58 @@ func isWordChar(ch byte) bool {
 
 func normalizeKeywordSpacing(input string) string {
 	var buf bytes.Buffer
-	inStr := false
-	var q byte
-	keywords := []string{"if", "while", "for", "match"}
+	parenKeywords := []string{"if", "while", "for", "match", "catch"}
 
 	for i := 0; i < len(input); {
-		ch := input[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+		if input[i] == '/' && i+1 < len(input) && input[i+1] == '*' {
+			end := strings.Index(input[i+2:], "*/")
+			if end != -1 {
+				endIdx := i + 2 + end + 2
+				buf.WriteString(input[i:endIdx])
+				i = endIdx
+				continue
 			}
-			buf.WriteByte(ch)
-			i++
-			continue
 		}
-		if inStr {
-			buf.WriteByte(ch)
-			i++
+		if ok, _, _, _ := scanStringTokenStart(input, i); ok {
+			end, _ := scanStringTokenEnd(input, i)
+			buf.WriteString(input[i:end])
+			i = end
 			continue
 		}
 
 		if strings.HasPrefix(input[i:], "}else") && (i+5 >= len(input) || !isWordChar(input[i+5])) {
-			buf.WriteString("} else")
-			i += 5
+			buf.WriteString("} ")
+			i++
+			continue
+		}
+		if strings.HasPrefix(input[i:], "}catch") && (i+6 >= len(input) || !isWordChar(input[i+6])) {
+			buf.WriteString("} ")
+			i++
+			continue
+		}
+		if strings.HasPrefix(input[i:], "}finally") && (i+8 >= len(input) || !isWordChar(input[i+8])) {
+			buf.WriteString("} ")
+			i++
 			continue
 		}
 		if strings.HasPrefix(input[i:], "else{") && (i == 0 || !isWordChar(input[i-1])) {
 			buf.WriteString("else {")
 			i += 5
+			continue
+		}
+		if strings.HasPrefix(input[i:], "try{") && (i == 0 || !isWordChar(input[i-1])) {
+			buf.WriteString("try {")
+			i += 4
+			continue
+		}
+		if strings.HasPrefix(input[i:], "catch{") && (i == 0 || !isWordChar(input[i-1])) {
+			buf.WriteString("catch {")
+			i += 6
+			continue
+		}
+		if strings.HasPrefix(input[i:], "finally{") && (i == 0 || !isWordChar(input[i-1])) {
+			buf.WriteString("finally {")
+			i += 8
 			continue
 		}
 		if strings.HasPrefix(input[i:], "){") {
@@ -447,21 +917,23 @@ func normalizeKeywordSpacing(input string) string {
 			continue
 		}
 
-		matchedKW := ""
-		for _, kw := range keywords {
-			if strings.HasPrefix(input[i:], kw+"(") && (i == 0 || !isWordChar(input[i-1])) {
-				matchedKW = kw
-				break
+		if i == 0 || (!isWordChar(input[i-1]) && input[i-1] != '.') {
+			matchedKW := ""
+			for _, kw := range parenKeywords {
+				if strings.HasPrefix(input[i:], kw+"(") {
+					matchedKW = kw
+					break
+				}
+			}
+			if matchedKW != "" {
+				buf.WriteString(matchedKW)
+				buf.WriteString(" (")
+				i += len(matchedKW) + 1
+				continue
 			}
 		}
-		if matchedKW != "" {
-			buf.WriteString(matchedKW)
-			buf.WriteString(" (")
-			i += len(matchedKW) + 1
-			continue
-		}
 
-		buf.WriteByte(ch)
+		buf.WriteByte(input[i])
 		i++
 	}
 	return buf.String()
@@ -469,26 +941,22 @@ func normalizeKeywordSpacing(input string) string {
 
 func normalizeOpSpacing(input, op string) string {
 	var buf bytes.Buffer
-	inStr := false
-	var q byte
 	opLen := len(op)
 
 	for i := 0; i < len(input); {
-		ch := input[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+		if input[i] == '/' && i+1 < len(input) && input[i+1] == '*' {
+			end := strings.Index(input[i+2:], "*/")
+			if end != -1 {
+				endIdx := i + 2 + end + 2
+				buf.WriteString(input[i:endIdx])
+				i = endIdx
+				continue
 			}
-			buf.WriteByte(ch)
-			i++
-			continue
 		}
-		if inStr {
-			buf.WriteByte(ch)
-			i++
+		if ok, _, _, _ := scanStringTokenStart(input, i); ok {
+			end, _ := scanStringTokenEnd(input, i)
+			buf.WriteString(input[i:end])
+			i = end
 			continue
 		}
 
@@ -496,7 +964,7 @@ func normalizeOpSpacing(input, op string) string {
 			// Don't format inside longer compound operators (e.g. '??' inside '??=')
 			if op == "??" {
 				if (i > 0 && input[i-1] == '?') || (i+opLen < len(input) && (input[i+opLen] == '=' || input[i+opLen] == '?')) {
-					buf.WriteByte(ch)
+					buf.WriteByte(input[i])
 					i++
 					continue
 				}
@@ -508,7 +976,9 @@ func normalizeOpSpacing(input, op string) string {
 				buf.Truncate(buf.Len() - 1)
 				s = buf.String()
 			}
-			buf.WriteByte(' ')
+			if buf.Len() > 0 {
+				buf.WriteByte(' ')
+			}
 			buf.WriteString(op)
 			buf.WriteByte(' ')
 			i += opLen
@@ -519,32 +989,99 @@ func normalizeOpSpacing(input, op string) string {
 			continue
 		}
 
-		buf.WriteByte(ch)
+		buf.WriteByte(input[i])
 		i++
 	}
 	return buf.String()
 }
 
+func isScientificExponentSign(input string, i int) bool {
+	if i <= 0 || i+1 >= len(input) {
+		return false
+	}
+	if input[i-1] != 'e' && input[i-1] != 'E' {
+		return false
+	}
+	if input[i+1] < '0' || input[i+1] > '9' {
+		return false
+	}
+	j := i - 2
+	digits := 0
+	seenDot := false
+	for j >= 0 {
+		c := input[j]
+		if c >= '0' && c <= '9' {
+			digits++
+			j--
+		} else if c == '.' && !seenDot {
+			seenDot = true
+			j--
+		} else {
+			break
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if j >= 0 && isWordChar(input[j]) {
+		return false
+	}
+	return true
+}
+
+func isUnaryMinus(beforeBuf string, input string, i int) bool {
+	trimmed := strings.TrimRight(beforeBuf, " \t")
+	// Skip trailing /* ... */ comment in trimmed if present
+	for strings.HasSuffix(trimmed, "*/") {
+		openIdx := strings.LastIndex(trimmed, "/*")
+		if openIdx == -1 {
+			break
+		}
+		trimmed = strings.TrimRight(trimmed[:openIdx], " \t")
+	}
+	if trimmed == "" {
+		return true
+	}
+	last := trimmed[len(trimmed)-1]
+	switch last {
+	case '(', '[', '{', ',', ';', ':', '=', '+', '-', '*', '/', '%', '<', '>', '&', '|', '^', '!', '~':
+		return true
+	case '?':
+		// Ternary '?' has space before it ("cond ? -1"), whereas postfix '?' is tight ("a? - 1")
+		if len(trimmed) == 1 || trimmed[len(trimmed)-2] == ' ' {
+			return true
+		}
+		return false
+	}
+	if isWordChar(last) {
+		word := getLastWord(trimmed)
+		switch word {
+		case "return", "throw", "yield", "await", "spawn", "case", "in", "if", "while", "match":
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeSingleOpSpacing(input, op string) string {
 	var buf bytes.Buffer
-	inStr := false
-	var q byte
 	opByte := op[0]
 
 	for i := 0; i < len(input); i++ {
 		ch := input[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+		if ch == '/' && i+1 < len(input) && input[i+1] == '*' {
+			end := strings.Index(input[i+2:], "*/")
+			if end != -1 {
+				endIdx := i + 2 + end + 2
+				buf.WriteString(input[i:endIdx])
+				i = endIdx - 1
+				continue
 			}
-			buf.WriteByte(ch)
-			continue
 		}
-		if inStr {
-			buf.WriteByte(ch)
+		if ok, _, _, _ := scanStringTokenStart(input, i); ok {
+			end, _ := scanStringTokenEnd(input, i)
+			buf.WriteString(input[i:end])
+			i = end - 1
 			continue
 		}
 
@@ -559,13 +1096,29 @@ func normalizeSingleOpSpacing(input, op string) string {
 				next = input[i+1]
 			}
 
-			// Don't format inside compound operators
-			if prev == '=' || prev == '!' || prev == '<' || prev == '>' || prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '|' || prev == '&' || prev == '^' || prev == '?' {
+			// Preserve scientific notation exponents like 1e-5, 1.5e+2
+			if (opByte == '+' || opByte == '-') && isScientificExponentSign(input, i) {
 				buf.WriteByte(ch)
 				continue
 			}
-			if next == '=' || next == '>' || next == '<' || next == '*' || next == '+' || next == '-' || next == '|' || next == '&' || next == '?' || next == '.' {
+
+			// Don't format inside compound operators
+			if prev == '=' || prev == '!' || prev == '<' || prev == '>' || prev == '+' || prev == '-' || prev == '*' || prev == '/' || prev == '|' || prev == '&' || prev == '^' || (prev == '?' && opByte == '=' && i >= 2 && input[i-2] == '?') {
 				buf.WriteByte(ch)
+				continue
+			}
+			if next == '=' || next == '>' || next == '<' || next == '*' || next == '|' || next == '&' || next == '?' || next == '.' || (opByte == '<' && next == '-') {
+				buf.WriteByte(ch)
+				continue
+			}
+
+			// Distinguish unary '-' from binary '-'
+			if opByte == '-' && isUnaryMinus(buf.String(), input, i) {
+				buf.WriteByte('-')
+				// Strip spaces between unary '-' and operand (e.g. "- 5" -> "-5")
+				for i+1 < len(input) && input[i+1] == ' ' {
+					i++
+				}
 				continue
 			}
 
@@ -575,7 +1128,9 @@ func normalizeSingleOpSpacing(input, op string) string {
 				buf.Truncate(buf.Len() - 1)
 				s = buf.String()
 			}
-			buf.WriteByte(' ')
+			if buf.Len() > 0 {
+				buf.WriteByte(' ')
+			}
 			buf.WriteByte(ch)
 			buf.WriteByte(' ')
 			for i+1 < len(input) && input[i+1] == ' ' {
@@ -589,76 +1144,24 @@ func normalizeSingleOpSpacing(input, op string) string {
 	return buf.String()
 }
 
-func normalizeTernaryColon(input string) string {
-	if !strings.Contains(input, " ? ") || !strings.Contains(input, ":") {
-		return input
-	}
-	var buf bytes.Buffer
-	inStr := false
-	var q byte
-	sawTernary := false
-
-	for i := 0; i < len(input); i++ {
-		ch := input[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
-			}
-			buf.WriteByte(ch)
-			continue
-		}
-		if inStr {
-			buf.WriteByte(ch)
-			continue
-		}
-
-		if i+3 <= len(input) && input[i:i+3] == " ? " {
-			sawTernary = true
-			buf.WriteString(" ? ")
-			i += 2
-			continue
-		}
-
-		if sawTernary && ch == ':' && (i+1 >= len(input) || input[i+1] != ':') && (i == 0 || input[i-1] != ':') {
-			s := buf.String()
-			for len(s) > 0 && s[len(s)-1] == ' ' {
-				buf.Truncate(buf.Len() - 1)
-				s = buf.String()
-			}
-			buf.WriteString(" : ")
-			if i+1 < len(input) && input[i+1] == ' ' {
-				i++
-			}
-			continue
-		}
-
-		buf.WriteByte(ch)
-	}
-	return buf.String()
-}
-
 func cleanDuplicateSpacesOutsideStrings(input string) string {
 	var buf bytes.Buffer
-	inStr := false
-	var q byte
 
 	for i := 0; i < len(input); i++ {
 		ch := input[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+		if ch == '/' && i+1 < len(input) && input[i+1] == '*' {
+			end := strings.Index(input[i+2:], "*/")
+			if end != -1 {
+				endIdx := i + 2 + end + 2
+				buf.WriteString(input[i:endIdx])
+				i = endIdx - 1
+				continue
 			}
-			buf.WriteByte(ch)
-			continue
 		}
-		if inStr {
-			buf.WriteByte(ch)
+		if ok, _, _, _ := scanStringTokenStart(input, i); ok {
+			end, _ := scanStringTokenEnd(input, i)
+			buf.WriteString(input[i:end])
+			i = end - 1
 			continue
 		}
 
@@ -672,25 +1175,22 @@ func cleanDuplicateSpacesOutsideStrings(input string) string {
 
 func cleanParenBracketSpacing(input string) string {
 	var buf bytes.Buffer
-	inStr := false
-	var q byte
 
 	for i := 0; i < len(input); {
 		ch := input[i]
-		if (ch == '"' || ch == '`') && !isQuoteEscaped(input, i) {
-			if !inStr {
-				inStr = true
-				q = ch
-			} else if q == ch {
-				inStr = false
+		if ch == '/' && i+1 < len(input) && input[i+1] == '*' {
+			end := strings.Index(input[i+2:], "*/")
+			if end != -1 {
+				endIdx := i + 2 + end + 2
+				buf.WriteString(input[i:endIdx])
+				i = endIdx
+				continue
 			}
-			buf.WriteByte(ch)
-			i++
-			continue
 		}
-		if inStr {
-			buf.WriteByte(ch)
-			i++
+		if ok, _, _, _ := scanStringTokenStart(input, i); ok {
+			end, _ := scanStringTokenEnd(input, i)
+			buf.WriteString(input[i:end])
+			i = end
 			continue
 		}
 
@@ -702,10 +1202,11 @@ func cleanParenBracketSpacing(input string) string {
 					lastWord := getLastWord(trimmedBefore)
 					keywordsWithSpace := map[string]bool{
 						"if": true, "while": true, "for": true, "match": true,
-						"in": true, "case": true, "and": true, "or": true, "not": true,
-						"return": true,
+						"in": true, "case": true, "catch": true, "and": true, "or": true, "not": true,
+						"return": true, "throw": true, "yield": true, "await": true,
 					}
-					if !keywordsWithSpace[lastWord] && lastWord != "" {
+					precededByDot := len(trimmedBefore) > len(lastWord) && trimmedBefore[len(trimmedBefore)-len(lastWord)-1] == '.'
+					if (!keywordsWithSpace[lastWord] || precededByDot) && lastWord != "" {
 						buf.Truncate(len(trimmedBefore))
 					}
 				}

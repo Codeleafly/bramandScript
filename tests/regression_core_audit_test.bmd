@@ -1,0 +1,492 @@
+// BramandScript Core Audit Regression Suite (tests/regression_core_audit_test.bmd)
+// End-to-end black-box verification for [PARS-01..04], [COMP-01..06], [CONC-01..03], [VM-01..04], [SEC-01..04].
+
+import "std/testing" as t;
+
+// Top-level loop-variable closure capture ([CONC-01])
+let top_for_closures = [];
+for v in [10, 20, 30] {
+    top_for_closures = push(top_for_closures, fn() { return v; });
+}
+
+let top_while_closures = [];
+let _wi = 0;
+while _wi < 3 {
+    let captured = _wi * 100;
+    top_while_closures = push(top_while_closures, fn() { return captured; });
+    _wi = _wi + 1;
+}
+
+describe("PARS-01..04: Parser & Lexer Audit Regressions", fn() {
+    test("PARS-01: Condition expressions starting with parenthesized sub-expressions", fn() {
+        let a = 4;
+        let hit_if = false;
+        if (a + 1) * 2 == 10 {
+            hit_if = true;
+        }
+        assert_true(hit_if);
+
+        let x = true;
+        let y = true;
+        let count = 0;
+        while (x) && y {
+            count = count + 1;
+            if count >= 2 {
+                y = false;
+            }
+        }
+        assert_eq(count, 2);
+    });
+
+    test("PARS-02: Postfix try '?' inside ternary expression", fn() {
+        let maybe_ok = fn(flag) {
+            if flag {
+                return Ok(42);
+            }
+            return Err("nope");
+        };
+        let eval_ternary = fn(cond, flag) {
+            return Ok(cond ? maybe_ok(flag)? : 99);
+        };
+
+        let r1 = eval_ternary(true, true);
+        assert_eq(r1.unwrap(), 42);
+
+        let r2 = eval_ternary(false, false);
+        assert_eq(r2.unwrap(), 99);
+
+        let r3 = eval_ternary(true, false);
+        assert_true(r3.is_err());
+
+        // Optional chaining with call and property access
+        let box = { "get": fn() { return { "y": 77 }; } };
+        let empty = null;
+        assert_eq(box?.get()?.y, 77);
+        assert_null(empty?.get()?.y);
+    });
+
+    test("PARS-03: Optional chaining short-circuits full contiguous chain", fn() {
+        let a = null;
+        assert_null(a?.b.c);
+        assert_null(a?.b[0]);
+        assert_null(a?.[0].x);
+        assert_null(a?.().x);
+
+        let side_effects = 0;
+        let bump = fn() {
+            side_effects = side_effects + 1;
+            return 0;
+        };
+        assert_null(a?.b[bump()]);
+        assert_eq(side_effects, 0);
+
+        let valid = { "b": [{ "x": 123 }] };
+        assert_eq(valid?.b[0].x, 123);
+    });
+
+    test("PARS-04: Reject keyword var names, empty hex/bin/oct literals, invalid params", fn() {
+        let r_kw = eval("let if = 1;");
+        assert_eq(type(r_kw), "ERROR");
+
+        let r_hex = eval("let x = 0x;");
+        assert_eq(type(r_hex), "ERROR");
+
+        let r_bin = eval("let x = 0b;");
+        assert_eq(type(r_bin), "ERROR");
+
+        let r_oct = eval("let x = 0o;");
+        assert_eq(type(r_oct), "ERROR");
+
+        let r_param = eval("fn bad(a,) { return a; }");
+        assert_eq(type(r_param), "ERROR");
+    });
+});
+
+describe("COMP-01..06: Compiler Semantics & Optimizer Regressions", fn() {
+    test("COMP-01: Nested match patterns and missing hash key rejection", fn() {
+        let classify = fn(val) {
+            return match val {
+                case [a, [b, c]] => { a + b + c }
+                case { "user": { "age": age } } => { age * 2 }
+                case { "present": _ } => { 999 }
+                default => { -1 }
+            };
+        };
+
+        assert_eq(classify([1, [2, 3]]), 6);
+        assert_eq(classify({ "user": { "age": 15 } }), 30);
+        // Missing "present" key MUST NOT match { "present": _ }
+        assert_eq(classify({ "other": 1 }), -1);
+        assert_eq(classify({ "present": null }), 999);
+    });
+
+    test("COMP-02: Spread operator '...arr' in function calls", fn() {
+        let sum4 = fn(a, b, c, d) {
+            return a + b + c + d;
+        };
+        let mid = [20, 30];
+        assert_eq(sum4(10, ...mid, 40), 100);
+
+        let p1 = [1, 2];
+        let p2 = [3, 4];
+        assert_eq(sum4(...p1, ...p2), 10);
+
+        let full = [5, 6, 7, 8];
+        assert_eq(sum4(...full), 26);
+    });
+
+    test("COMP-03: Bare import inside block/fn rejected & const not overwritten", fn() {
+        let r_fn_import = eval("fn f() { import \"std/strings\"; }");
+        assert_eq(type(r_fn_import), "ERROR");
+
+        let r_const_shadow = eval("const split = 123; import \"std/strings\";");
+        assert_eq(type(r_const_shadow), "ERROR");
+    });
+
+    test("COMP-04: Const redeclaration rejected & catch rethrow still runs finally", fn() {
+        let r_redecl = eval("const C = 1; let C = 2;");
+        assert_eq(type(r_redecl), "ERROR");
+
+        let r_redecl2 = eval("const C = 1; const C = 2;");
+        assert_eq(type(r_redecl2), "ERROR");
+
+        let events = [];
+        let outer_caught = "";
+        try {
+            try {
+                events = push(events, "try");
+                throw "boom1";
+            } catch e {
+                events = push(events, "catch");
+                throw "boom2";
+            } finally {
+                events = push(events, "finally");
+            }
+        } catch outer_e {
+            outer_caught = outer_e;
+            events = push(events, "outer_catch");
+        }
+
+        assert_eq(outer_caught, "boom2");
+        assert_eq(len(events), 4);
+        assert_eq(events[0], "try");
+        assert_eq(events[1], "catch");
+        assert_eq(events[2], "finally");
+        assert_eq(events[3], "outer_catch");
+    });
+
+    test("COMP-05: for k, v in hash handles mutation safely without corruption", fn() {
+        let h = { "a": 1, "b": 2, "c": 3 };
+        let seen = [];
+        for k, v in h {
+            seen = push(seen, k + ":" + str(v));
+            if k == "a" {
+                h["d"] = 4;
+                delete(h, "b");
+            }
+        }
+        // Snapshot keys taken at loop start: a, b, c (3 items)
+        assert_eq(len(seen), 3);
+        assert_eq(h["d"], 4);
+    });
+
+    test("COMP-06: Constant folding does not crash compile on runtime errors", fn() {
+        let caught = false;
+        try {
+            let x = 1 / 0;
+            assert_true(x == 0);
+        } catch e {
+            caught = true;
+        }
+        assert_true(caught);
+    });
+});
+
+describe("CONC-01..03: Loop Closures, Shared Collections & Actors", fn() {
+    test("CONC-01: Top-level and function-scoped loop-variable closure captures", fn() {
+        assert_eq(top_for_closures[0](), 10);
+        assert_eq(top_for_closures[1](), 20);
+        assert_eq(top_for_closures[2](), 30);
+
+        assert_eq(top_while_closures[0](), 0);
+        assert_eq(top_while_closures[1](), 100);
+        assert_eq(top_while_closures[2](), 200);
+
+        let make_closures = fn() {
+            let fns = [];
+            for item in ["x", "y", "z"] {
+                fns = push(fns, fn() { return item; });
+            }
+            return fns;
+        };
+        let fn_list = make_closures();
+        assert_eq(fn_list[0](), "x");
+        assert_eq(fn_list[1](), "y");
+        assert_eq(fn_list[2](), "z");
+
+        let make_kv_closures = fn() {
+            let out = [];
+            for k, v in { "p": 11, "q": 22 } {
+                out = push(out, fn() { return k + "=" + str(v); });
+            }
+            return out;
+        };
+        let kv_list = make_kv_closures();
+        assert_eq(kv_list[0](), "p=11");
+        assert_eq(kv_list[1](), "q=22");
+    });
+
+    test("CONC-02: Concurrent spawn operations on Array, Hash, and Bytes", fn() {
+        let shared_hash = {};
+        let shared_arr = [0, 0, 0, 0];
+        let shared_bytes = bytes(4);
+        let done = chan(8);
+
+        let w = 0;
+        while w < 8 {
+            let idx = w;
+            spawn fn() {
+                shared_hash["k" + str(idx)] = idx * 10;
+                shared_arr[idx % 4] = idx;
+                shared_bytes[idx % 4] = idx + 65;
+                done <- true;
+            }();
+            w = w + 1;
+        }
+
+        let j = 0;
+        while j < 8 {
+            <- done;
+            j = j + 1;
+        }
+
+        assert_eq(len(keys(shared_hash)), 8);
+        assert_eq(len(shared_arr), 4);
+        assert_eq(len(shared_bytes), 4);
+    });
+
+    test("CONC-03: Actor preserves FIFO message ordering under burst", fn() {
+        let received = [];
+        let done = chan(1);
+        let a = actor(fn(msg) {
+            if msg == "DONE" {
+                done <- true;
+            } else {
+                received = push(received, msg);
+            }
+        });
+
+        let i = 0;
+        while i < 50 {
+            a.send(i);
+            i = i + 1;
+        }
+        a.send("DONE");
+        <- done;
+        a.stop();
+
+        assert_eq(len(received), 50);
+        let ok_order = true;
+        let k = 0;
+        while k < 50 {
+            if received[k] != k {
+                ok_order = false;
+            }
+            k = k + 1;
+        }
+        assert_true(ok_order);
+    });
+});
+
+describe("VM-01..04: VM Safety, Try Propagate, Callables & Conversions", fn() {
+    test("VM-01: BigFloat NaN/Inf safety and sort with Float NaN", fn() {
+        let nan_val = float("NaN");
+        let sorted = sort([nan_val, 3.0, 1.0, 2.0]);
+        assert_eq(len(sorted), 4);
+
+        let bf = big_float("12.5");
+        assert_false(bf == nan_val);
+        assert_true(bf != nan_val);
+
+        let r_bf = eval("big_float(\"NaN\")");
+        assert_eq(type(r_bf), "ERROR");
+
+        let r_inf = eval("big_float(\"Inf\")");
+        assert_eq(type(r_inf), "ERROR");
+
+        let r_add = eval("big_float(\"1.0\") + float(\"NaN\")");
+        assert_eq(type(r_add), "ERROR");
+    });
+
+    test("VM-02: OpTryPropagate preserves Err/None and runs defer", fn() {
+        let log = [];
+        let inner = fn() {
+            defer fn() { log = push(log, "inner_defer"); }();
+            let v = Err("bad_input")?;
+            return Ok(v);
+        };
+        let outer = fn() {
+            defer fn() { log = push(log, "outer_defer"); }();
+            let res = inner();
+            return res;
+        };
+
+        let out = outer();
+        assert_true(out.is_err());
+        assert_eq(len(log), 2);
+        assert_eq(log[0], "inner_defer");
+        assert_eq(log[1], "outer_defer");
+
+        // Top-level ExecuteCallable propagation via eval()
+        let eval_res = eval("let _d = []; fn f() { defer fn() { _d = push(_d, 1); }(); return Err(\"top_err\")?; } f()");
+        assert_true(eval_res.is_err());
+    });
+
+    test("VM-03: __call__ callable hashes work inside ExecuteCallable & direct calls", fn() {
+        let multiplier = {
+            "factor": 3,
+            "__call__": fn(x) {
+                return x * 3;
+            }
+        };
+        assert_eq(multiplier(7), 21);
+
+        let r_ok = Ok(7).map(multiplier);
+        assert_eq(r_ok.unwrap(), 21);
+
+        let r_some = Some(5).map(multiplier);
+        assert_eq(r_some.unwrap(), 15);
+    });
+
+    test("VM-04: Shift DoS guard, f-string bytes, BigInt/BigFloat casts & negative index", fn() {
+        let r_shift = eval("1 << 100000000");
+        assert_eq(type(r_shift), "ERROR");
+
+        let b = bytes([65, 66, 67]);
+        let s = f"{b}";
+        assert_eq(type(s), "STRING");
+        assert_eq(s, "bytes([41 42 43])");
+
+        let bi = big_int("12345");
+        let bf = big_float("42.5");
+        assert_eq(int(bi), 12345);
+        assert_eq(float(bi), 12345.0);
+        assert_eq(int(bf), 42);
+        assert_eq(float(bf), 42.5);
+
+        let arr = [10, 20, 30];
+        assert_eq(arr[-1], 30);
+        assert_eq(arr[-3], 10);
+        assert_null(arr[-4]);
+
+        let text = "hello";
+        assert_eq(text[-1], "o");
+        assert_eq(text[-5], "h");
+        assert_null(text[-6]);
+
+        assert_eq(b[-1], 67);
+        assert_eq(b[-3], 65);
+        assert_null(b[-4]);
+    });
+});
+
+describe("SEC-01..04: PackageContract Enforcement Across eval & spawn", fn() {
+    test("SEC-01..04: eval and spawn inside restricted package inherit PackageContract", fn() {
+        let work_dir = "tests/fixtures/core_audit_sec";
+        exec("rm -rf " + work_dir);
+        exec("mkdir -p " + work_dir + "/restricted_pkg");
+
+        let manifest = "{\n" +
+            "  \"name\": \"core_audit_restricted\",\n" +
+            "  \"version\": \"1.0.0\",\n" +
+            "  \"entry\": \"main.bmd\",\n" +
+            "  \"permissions\": {\n" +
+            "    \"network\": false,\n" +
+            "    \"filesystem_read\": true,\n" +
+            "    \"filesystem_write\": false,\n" +
+            "    \"subprocess\": false\n" +
+            "  }\n" +
+            "}";
+        write_file(work_dir + "/restricted_pkg/bmdpkg.json", manifest);
+
+        let pkg_src = "let try_eval_exec = fn() {\n" +
+            "    return eval(\"exec(\\\"echo escaped\\\")\");\n" +
+            "};\n" +
+            "let try_spawn_exec = fn() {\n" +
+            "    let ch = chan(1);\n" +
+            "    spawn fn() {\n" +
+            "        let r = \"\";\n" +
+            "        try {\n" +
+            "            exec(\"echo spawned\");\n" +
+            "            r = \"ALLOWED\";\n" +
+            "        } catch e {\n" +
+            "            r = str(e);\n" +
+            "        }\n" +
+            "        ch <- r;\n" +
+            "    }();\n" +
+            "    return <- ch;\n" +
+            "};\n";
+        write_file(work_dir + "/restricted_pkg/main.bmd", pkg_src);
+
+        let inst_res = exec("./bramand install " + work_dir + "/restricted_pkg");
+        assert_eq(inst_res["exit_code"], 0);
+
+        let runner_script = work_dir + "/run_sec.bmd";
+        write_file(runner_script,
+            "import \"local/core_audit_restricted@1.0.0\" as rp;\n" +
+            "let e1 = rp.try_eval_exec();\n" +
+            "assert_eq(type(e1), \"ERROR\");\n" +
+            "assert_eq(contains(str(e1), \"SecurityError\"), true);\n" +
+            "let e2 = rp.try_spawn_exec();\n" +
+            "assert_eq(contains(e2, \"SecurityError\"), true);\n" +
+            "println(\"SEC_OK\");\n"
+        );
+
+        let run_res = exec("./bramand run --allow-all " + runner_script);
+        assert_eq(run_res["exit_code"], 0);
+        assert_eq(contains(run_res["stdout"], "SEC_OK"), true);
+
+        exec("rm -rf " + work_dir);
+    });
+});
+
+describe("Adversarial Gate 2 Regressions", fn() {
+    test("PARS-02: Ternary with postfix '?' followed by binary '-'", fn() {
+        let res = eval("fn f(cond) { let a = fn() { return Ok(10); }; return Ok(cond ? a()? - 1 : 99); } f(true).unwrap();");
+        assert_eq(res, 9);
+    });
+
+    test("COMP-02: spawn with spread argument expands arguments", fn() {
+        let ch = chan(1);
+        fn add2(a, b) {
+            try {
+                ch <- (a + b);
+            } catch e {
+                ch <- ("ERR:" + str(e));
+            }
+        }
+        let pair = [10, 32];
+        spawn add2(...pair);
+        assert_eq(<-ch, 42);
+    });
+
+    test("VM-02/VM-03: Struct self-method call inside defer sees flushed field updates", fn() {
+        struct Box {
+            x,
+            y,
+            fn set_y(v) {
+                y = x + v;
+            }
+            fn run_with_defer() {
+                defer set_y(100);
+                x = 42;
+                return x;
+            }
+        }
+        let b = Box(0, 0);
+        let rx = b.run_with_defer();
+        assert_eq(rx, 42);
+        assert_eq(b.x, 42);
+        assert_eq(b.y, 142);
+    });
+});

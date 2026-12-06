@@ -7,54 +7,45 @@ import (
 	"bramandscript/object"
 )
 
+func extractStatsNumbers(args []object.Object) []float64 {
+	var nums []float64
+	if len(args) == 1 {
+		if arr, ok := args[0].(*object.Array); ok {
+			arr.Mu.RLock()
+			elems := make([]object.Object, len(arr.Elements))
+			copy(elems, arr.Elements)
+			arr.Mu.RUnlock()
+			for _, el := range elems {
+				if v, ok := toFloat(el); ok {
+					nums = append(nums, v)
+				}
+			}
+		}
+	} else {
+		for _, arg := range args {
+			if v, ok := toFloat(arg); ok {
+				nums = append(nums, v)
+			}
+		}
+	}
+	return nums
+}
+
 func init() {
 	RegisterBuiltin("sum", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
-			var nums []float64
-			if len(args) == 1 {
-				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
-						if v, ok := toFloat(el); ok {
-							nums = append(nums, v)
-						}
-					}
-				}
-			} else {
-				for _, arg := range args {
-					if v, ok := toFloat(arg); ok {
-						nums = append(nums, v)
-					}
-				}
-			}
+			nums := extractStatsNumbers(args)
 			var sum float64
 			for _, n := range nums {
 				sum += n
 			}
-			if math.Floor(sum) == sum {
-				return &object.Integer{Value: int64(sum)}
-			}
-			return &object.Float{Value: sum}
+			return numberFromFloat(sum)
 		},
 	})
 
 	meanBuiltin := &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
-			var nums []float64
-			if len(args) == 1 {
-				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
-						if v, ok := toFloat(el); ok {
-							nums = append(nums, v)
-						}
-					}
-				}
-			} else {
-				for _, arg := range args {
-					if v, ok := toFloat(arg); ok {
-						nums = append(nums, v)
-					}
-				}
-			}
+			nums := extractStatsNumbers(args)
 			if len(nums) == 0 {
 				return Null
 			}
@@ -69,22 +60,7 @@ func init() {
 
 	RegisterBuiltin("median", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
-			var nums []float64
-			if len(args) == 1 {
-				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
-						if v, ok := toFloat(el); ok {
-							nums = append(nums, v)
-						}
-					}
-				}
-			} else {
-				for _, arg := range args {
-					if v, ok := toFloat(arg); ok {
-						nums = append(nums, v)
-					}
-				}
-			}
+			nums := extractStatsNumbers(args)
 			if len(nums) == 0 {
 				return Null
 			}
@@ -99,22 +75,7 @@ func init() {
 
 	RegisterBuiltin("mode", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
-			var nums []float64
-			if len(args) == 1 {
-				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
-						if v, ok := toFloat(el); ok {
-							nums = append(nums, v)
-						}
-					}
-				}
-			} else {
-				for _, arg := range args {
-					if v, ok := toFloat(arg); ok {
-						nums = append(nums, v)
-					}
-				}
-			}
+			nums := extractStatsNumbers(args)
 			if len(nums) == 0 {
 				return Null
 			}
@@ -128,31 +89,13 @@ func init() {
 					modeVal = n
 				}
 			}
-			if math.Floor(modeVal) == modeVal {
-				return &object.Integer{Value: int64(modeVal)}
-			}
-			return &object.Float{Value: modeVal}
+			return numberFromFloat(modeVal)
 		},
 	})
 
 	RegisterBuiltin("variance", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
-			var nums []float64
-			if len(args) == 1 {
-				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
-						if v, ok := toFloat(el); ok {
-							nums = append(nums, v)
-						}
-					}
-				}
-			} else {
-				for _, arg := range args {
-					if v, ok := toFloat(arg); ok {
-						nums = append(nums, v)
-					}
-				}
-			}
+			nums := extractStatsNumbers(args)
 			if len(nums) == 0 {
 				return Null
 			}
@@ -172,22 +115,7 @@ func init() {
 
 	RegisterBuiltin("std_dev", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
-			var nums []float64
-			if len(args) == 1 {
-				if arr, ok := args[0].(*object.Array); ok {
-					for _, el := range arr.Elements {
-						if v, ok := toFloat(el); ok {
-							nums = append(nums, v)
-						}
-					}
-				}
-			} else {
-				for _, arg := range args {
-					if v, ok := toFloat(arg); ok {
-						nums = append(nums, v)
-					}
-				}
-			}
+			nums := extractStatsNumbers(args)
 			if len(nums) == 0 {
 				return Null
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 type Instructions []byte
@@ -106,6 +107,11 @@ const (
 	OpTryPropagate
 	OpTuple
 	OpAwait
+
+	// Loop-variable per-iteration local definition & spread calls
+	OpDefLocal
+	OpCallSpread
+	OpSpawnSpread
 )
 
 type Definition struct {
@@ -177,6 +183,9 @@ var definitions = map[Opcode]*Definition{
 	OpTryPropagate:     {"OpTryPropagate", []int{}},
 	OpTuple:            {"OpTuple", []int{2}},
 	OpAwait:            {"OpAwait", []int{}},
+	OpDefLocal:         {"OpDefLocal", []int{2}},
+	OpCallSpread:       {"OpCallSpread", []int{}},
+	OpSpawnSpread:      {"OpSpawnSpread", []int{}},
 }
 
 func Lookup(op byte) (*Definition, error) {
@@ -192,6 +201,9 @@ func Make(op Opcode, operands ...int) []byte {
 	if !ok {
 		return []byte{}
 	}
+	if len(operands) != len(def.OperandWidths) {
+		return []byte{}
+	}
 
 	instructionLen := 1
 	for _, w := range def.OperandWidths {
@@ -204,15 +216,29 @@ func Make(op Opcode, operands ...int) []byte {
 	offset := 1
 	for i, o := range operands {
 		width := def.OperandWidths[i]
+		if o < 0 {
+			return []byte{}
+		}
 		switch width {
 		case 8:
 			binary.BigEndian.PutUint64(instruction[offset:], uint64(o))
 		case 4:
+			if int64(o) > math.MaxUint32 {
+				return []byte{}
+			}
 			binary.BigEndian.PutUint32(instruction[offset:], uint32(o))
 		case 2:
+			if o > math.MaxUint16 {
+				return []byte{}
+			}
 			binary.BigEndian.PutUint16(instruction[offset:], uint16(o))
 		case 1:
+			if o > math.MaxUint8 {
+				return []byte{}
+			}
 			instruction[offset] = byte(o)
+		default:
+			return []byte{}
 		}
 		offset += width
 	}
@@ -221,23 +247,41 @@ func Make(op Opcode, operands ...int) []byte {
 }
 
 func ReadOperands(def *Definition, ins Instructions) ([]int, int) {
-	operands := make([]int, len(def.OperandWidths))
+	if def == nil {
+		return nil, 0
+	}
+
+	operands := make([]int, 0, len(def.OperandWidths))
 	offset := 0
 
-	for i, width := range def.OperandWidths {
+	for _, width := range def.OperandWidths {
 		if offset+width > len(ins) {
 			return operands, offset
 		}
+		var val int
 		switch width {
 		case 8:
-			operands[i] = int(binary.BigEndian.Uint64(ins[offset:]))
+			u := binary.BigEndian.Uint64(ins[offset:])
+			if u > uint64(math.MaxInt) {
+				val = math.MaxInt
+			} else {
+				val = int(u)
+			}
 		case 4:
-			operands[i] = int(binary.BigEndian.Uint32(ins[offset:]))
+			u := binary.BigEndian.Uint32(ins[offset:])
+			if uint64(u) > uint64(math.MaxInt) {
+				val = math.MaxInt
+			} else {
+				val = int(u)
+			}
 		case 2:
-			operands[i] = int(binary.BigEndian.Uint16(ins[offset:]))
+			val = int(binary.BigEndian.Uint16(ins[offset:]))
 		case 1:
-			operands[i] = int(ins[offset])
+			val = int(ins[offset])
+		default:
+			return operands, offset
 		}
+		operands = append(operands, val)
 		offset += width
 	}
 
@@ -268,7 +312,7 @@ func (ins Instructions) fmtInstruction(def *Definition, operands []int) string {
 	operandCount := len(def.OperandWidths)
 
 	if len(operands) != operandCount {
-		return fmt.Sprintf("ERROR: operand len %d does not match defined %d\n",
+		return fmt.Sprintf("ERROR: operand len %d does not match defined %d",
 			len(operands), operandCount)
 	}
 

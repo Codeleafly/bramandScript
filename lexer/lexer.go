@@ -9,14 +9,16 @@ import (
 )
 
 type Lexer struct {
-	input                  string
-	position               int  // current byte offset of ch
-	readPosition           int  // next byte offset
-	ch                     rune // current rune (0 for EOF)
-	chWidth                int  // byte width of current rune
-	line                   int  // line number (1-based)
-	col                    int  // col number (1-based, rune-based)
-	hasUnterminatedComment bool
+	input                   string
+	position                int  // current byte offset of ch
+	readPosition            int  // next byte offset
+	ch                      rune // current rune (0 for EOF)
+	chWidth                 int  // byte width of current rune
+	line                    int  // line number (1-based)
+	col                     int  // col number (1-based, rune-based)
+	hasUnterminatedComment  bool
+	unterminatedCommentLine int
+	unterminatedCommentCol  int
 }
 
 func New(input string) *Lexer {
@@ -62,7 +64,12 @@ func (l *Lexer) NextToken() token.Token {
 
 	if l.hasUnterminatedComment {
 		l.hasUnterminatedComment = false
-		return token.Token{Type: token.ILLEGAL, Literal: "unterminated block comment", Line: curLine, Col: curCol}
+		return token.Token{
+			Type:    token.ILLEGAL,
+			Literal: "unterminated block comment",
+			Line:    l.unterminatedCommentLine,
+			Col:     l.unterminatedCommentCol,
+		}
 	}
 
 	switch l.ch {
@@ -255,7 +262,10 @@ func (l *Lexer) NextToken() token.Token {
 			tokType := token.LookupIdent(lit)
 			return token.Token{Type: tokType, Literal: lit, Line: curLine, Col: curCol}
 		} else if isDigit(l.ch) {
-			lit, isFloat := l.readNumber()
+			lit, isFloat, ok := l.readNumber()
+			if !ok {
+				return token.Token{Type: token.ILLEGAL, Literal: lit, Line: curLine, Col: curCol}
+			}
 			var tokType token.TokenType = token.INT
 			if isFloat {
 				tokType = token.FLOAT
@@ -295,11 +305,15 @@ func (l *Lexer) skipWhitespaceAndComments() {
 		}
 		// Multi-line comment: /* ... */
 		if l.ch == '/' && l.peekChar() == '*' {
+			commentLine := l.line
+			commentCol := l.col
 			l.readChar()
 			l.readChar()
 			for {
 				if l.ch == 0 {
 					l.hasUnterminatedComment = true
+					l.unterminatedCommentLine = commentLine
+					l.unterminatedCommentCol = commentCol
 					break
 				}
 				if l.ch == '\n' {
@@ -327,7 +341,7 @@ func (l *Lexer) readIdentifier() string {
 	return l.input[startPos:l.position]
 }
 
-func (l *Lexer) readNumber() (string, bool) {
+func (l *Lexer) readNumber() (string, bool, bool) {
 	startPos := l.position
 	isFloat := false
 
@@ -336,24 +350,39 @@ func (l *Lexer) readNumber() (string, bool) {
 		if next == 'x' || next == 'X' {
 			l.readChar() // consume '0'
 			l.readChar() // consume 'x'/'X'
+			digits := 0
 			for isHexDigit(l.ch) {
 				l.readChar()
+				digits++
 			}
-			return l.input[startPos:l.position], false
+			if digits == 0 {
+				return l.input[startPos:l.position], false, false
+			}
+			return l.input[startPos:l.position], false, true
 		} else if next == 'b' || next == 'B' {
 			l.readChar() // consume '0'
 			l.readChar() // consume 'b'/'B'
+			digits := 0
 			for l.ch == '0' || l.ch == '1' {
 				l.readChar()
+				digits++
 			}
-			return l.input[startPos:l.position], false
+			if digits == 0 {
+				return l.input[startPos:l.position], false, false
+			}
+			return l.input[startPos:l.position], false, true
 		} else if next == 'o' || next == 'O' {
 			l.readChar() // consume '0'
 			l.readChar() // consume 'o'/'O'
+			digits := 0
 			for l.ch >= '0' && l.ch <= '7' {
 				l.readChar()
+				digits++
 			}
-			return l.input[startPos:l.position], false
+			if digits == 0 {
+				return l.input[startPos:l.position], false, false
+			}
+			return l.input[startPos:l.position], false, true
 		}
 	}
 
@@ -394,7 +423,7 @@ func (l *Lexer) readNumber() (string, bool) {
 		}
 	}
 
-	return l.input[startPos:l.position], isFloat
+	return l.input[startPos:l.position], isFloat, true
 }
 
 func (l *Lexer) readString() (string, bool) {
@@ -415,6 +444,13 @@ func (l *Lexer) readString() (string, bool) {
 		}
 		if l.ch == '\\' {
 			l.readChar()
+			if l.ch == 0 {
+				return "", false
+			}
+			if l.ch == '\n' {
+				l.line++
+				l.col = 0
+			}
 			switch l.ch {
 			case 'n':
 				sb.WriteRune('\n')
@@ -524,6 +560,10 @@ func (l *Lexer) readFormatString(quote rune) (string, bool) {
 			if l.ch == 0 {
 				return "", false
 			}
+			if l.ch == '\n' {
+				l.line++
+				l.col = 0
+			}
 			sb.WriteRune(l.ch)
 			l.readChar()
 			continue
@@ -539,9 +579,31 @@ func (l *Lexer) readFormatString(quote rune) (string, bool) {
 		}
 
 		if braceDepth > 0 {
-			if l.ch == '"' || l.ch == '\'' {
+			if (l.ch == 'f' || l.ch == 'F') && l.peekChar() == '"' {
+				sb.WriteRune(l.ch)
+				l.readChar()
+				sb.WriteRune('"')
+				inner, ok := l.readFormatString('"')
+				if !ok {
+					return "", false
+				}
+				sb.WriteString(inner)
+				sb.WriteRune('"')
+				continue
+			}
+			if l.ch == '`' {
+				sb.WriteRune('`')
+				inner, ok := l.readFormatString('`')
+				if !ok {
+					return "", false
+				}
+				sb.WriteString(inner)
+				sb.WriteRune('`')
+				continue
+			}
+			if l.ch == '"' {
 				inString = true
-				strQuote = l.ch
+				strQuote = '"'
 				sb.WriteRune(l.ch)
 				l.readChar()
 				continue

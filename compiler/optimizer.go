@@ -50,6 +50,9 @@ func foldIntegerInfix(tok token.Token, op string, intLeft, intRight *ast.Integer
 			if b2.Sign() < 0 || b2.Cmp(big.NewInt(100)) > 0 {
 				return nil
 			}
+			if b1.BitLen()*int(b2.Int64()) > 4096 {
+				return nil
+			}
 			return makeFoldedInt(tok, new(big.Int).Exp(b1, b2, nil))
 		case "&":
 			return makeFoldedInt(tok, new(big.Int).And(b1, b2))
@@ -128,7 +131,11 @@ func foldIntegerInfix(tok token.Token, op string, intLeft, intRight *ast.Integer
 		if v2 < 0 || v2 > 100 {
 			return nil
 		}
-		return makeFoldedInt(tok, new(big.Int).Exp(big.NewInt(v1), big.NewInt(v2), nil))
+		b1 := big.NewInt(v1)
+		if b1.BitLen()*int(v2) > 4096 {
+			return nil
+		}
+		return makeFoldedInt(tok, new(big.Int).Exp(b1, big.NewInt(v2), nil))
 	case "&":
 		return &ast.IntegerLiteral{Token: tok, Value: v1 & v2}
 	case "|":
@@ -182,8 +189,15 @@ func FoldConstants(node ast.Node) ast.Node {
 		if !ok {
 			return n
 		}
-		n.Left = leftExpr
-		n.Right = rightExpr
+		foldedNode := n
+		if leftExpr != n.Left || rightExpr != n.Right {
+			foldedNode = &ast.InfixExpression{
+				Token:    n.Token,
+				Left:     leftExpr,
+				Operator: n.Operator,
+				Right:    rightExpr,
+			}
+		}
 
 		// Integer op Integer (including BigInt & int64 overflow promotion)
 		intLeft, okLeft := leftExpr.(*ast.IntegerLiteral)
@@ -200,31 +214,43 @@ func FoldConstants(node ast.Node) ast.Node {
 		if okFLeft && okFRight {
 			v1 := floatLeft.Value
 			v2 := floatRight.Value
-			switch n.Operator {
-			case "+":
-				return &ast.FloatLiteral{Token: n.Token, Value: v1 + v2}
-			case "-":
-				return &ast.FloatLiteral{Token: n.Token, Value: v1 - v2}
-			case "*":
-				return &ast.FloatLiteral{Token: n.Token, Value: v1 * v2}
-			case "/":
-				if v2 != 0.0 {
-					return &ast.FloatLiteral{Token: n.Token, Value: v1 / v2}
+			if !math.IsNaN(v1) && !math.IsNaN(v2) && !math.IsInf(v1, 0) && !math.IsInf(v2, 0) {
+				switch n.Operator {
+				case "+":
+					if res := v1 + v2; !math.IsNaN(res) && !math.IsInf(res, 0) {
+						return &ast.FloatLiteral{Token: n.Token, Value: res}
+					}
+				case "-":
+					if res := v1 - v2; !math.IsNaN(res) && !math.IsInf(res, 0) {
+						return &ast.FloatLiteral{Token: n.Token, Value: res}
+					}
+				case "*":
+					if res := v1 * v2; !math.IsNaN(res) && !math.IsInf(res, 0) {
+						return &ast.FloatLiteral{Token: n.Token, Value: res}
+					}
+				case "/":
+					if v2 != 0.0 {
+						if res := v1 / v2; !math.IsNaN(res) && !math.IsInf(res, 0) {
+							return &ast.FloatLiteral{Token: n.Token, Value: res}
+						}
+					}
+				case "**":
+					if res := math.Pow(v1, v2); !math.IsNaN(res) && !math.IsInf(res, 0) {
+						return &ast.FloatLiteral{Token: n.Token, Value: res}
+					}
+				case "==":
+					return &ast.BooleanLiteral{Token: n.Token, Value: v1 == v2}
+				case "!=":
+					return &ast.BooleanLiteral{Token: n.Token, Value: v1 != v2}
+				case "<":
+					return &ast.BooleanLiteral{Token: n.Token, Value: v1 < v2}
+				case ">":
+					return &ast.BooleanLiteral{Token: n.Token, Value: v1 > v2}
+				case "<=":
+					return &ast.BooleanLiteral{Token: n.Token, Value: v1 <= v2}
+				case ">=":
+					return &ast.BooleanLiteral{Token: n.Token, Value: v1 >= v2}
 				}
-			case "**":
-				return &ast.FloatLiteral{Token: n.Token, Value: math.Pow(v1, v2)}
-			case "==":
-				return &ast.BooleanLiteral{Token: n.Token, Value: v1 == v2}
-			case "!=":
-				return &ast.BooleanLiteral{Token: n.Token, Value: v1 != v2}
-			case "<":
-				return &ast.BooleanLiteral{Token: n.Token, Value: v1 < v2}
-			case ">":
-				return &ast.BooleanLiteral{Token: n.Token, Value: v1 > v2}
-			case "<=":
-				return &ast.BooleanLiteral{Token: n.Token, Value: v1 <= v2}
-			case ">=":
-				return &ast.BooleanLiteral{Token: n.Token, Value: v1 >= v2}
 			}
 		}
 
@@ -254,7 +280,7 @@ func FoldConstants(node ast.Node) ast.Node {
 			}
 		}
 
-		return n
+		return foldedNode
 
 	case *ast.PrefixExpression:
 		if n.Right == nil {
@@ -264,7 +290,14 @@ func FoldConstants(node ast.Node) ast.Node {
 		if !ok {
 			return n
 		}
-		n.Right = rightExpr
+		foldedNode := n
+		if rightExpr != n.Right {
+			foldedNode = &ast.PrefixExpression{
+				Token:    n.Token,
+				Operator: n.Operator,
+				Right:    rightExpr,
+			}
+		}
 
 		switch n.Operator {
 		case "!":
@@ -282,7 +315,9 @@ func FoldConstants(node ast.Node) ast.Node {
 				return &ast.IntegerLiteral{Token: n.Token, Value: -i.Value}
 			}
 			if f, ok := rightExpr.(*ast.FloatLiteral); ok {
-				return &ast.FloatLiteral{Token: n.Token, Value: -f.Value}
+				if !math.IsNaN(f.Value) && !math.IsInf(f.Value, 0) {
+					return &ast.FloatLiteral{Token: n.Token, Value: -f.Value}
+				}
 			}
 		case "~":
 			if i, ok := rightExpr.(*ast.IntegerLiteral); ok {
@@ -292,7 +327,7 @@ func FoldConstants(node ast.Node) ast.Node {
 				return &ast.IntegerLiteral{Token: n.Token, Value: ^i.Value}
 			}
 		}
-		return n
+		return foldedNode
 
 	default:
 		return node
@@ -305,11 +340,42 @@ func OptimizeBytecode(ins code.Instructions) code.Instructions {
 	return out
 }
 
+func isJumpOpcode(op code.Opcode) bool {
+	return op == code.OpJump || op == code.OpJumpNotTruthy || op == code.OpJumpTruthy ||
+		op == code.OpPushHandler || op == code.OpJumpNotNull || op == code.OpJumpNull
+}
+
 // OptimizeBytecodeWithSourceMap performs peephole optimization and remaps source line metadata.
 func OptimizeBytecodeWithSourceMap(ins code.Instructions, src []int) (code.Instructions, []int) {
 	if len(ins) < 2 {
 		return ins, src
 	}
+
+	// Collect all existing jump targets so we never eliminate an OpPop that a jump lands on.
+	jumpTargets := make(map[int]bool)
+	for pos := 0; pos < len(ins); {
+		op := code.Opcode(ins[pos])
+		def, err := code.Lookup(ins[pos])
+		if err != nil {
+			pos++
+			continue
+		}
+		insLen := 1
+		for _, w := range def.OperandWidths {
+			insLen += w
+		}
+		if pos+insLen > len(ins) {
+			break
+		}
+		if isJumpOpcode(op) && pos+9 <= len(ins) {
+			u := binary.BigEndian.Uint64(ins[pos+1:])
+			if u <= uint64(len(ins)) {
+				jumpTargets[int(u)] = true
+			}
+		}
+		pos += insLen
+	}
+
 	out := make(code.Instructions, 0, len(ins))
 	var outSrc []int
 	if src != nil {
@@ -354,8 +420,8 @@ func OptimizeBytecodeWithSourceMap(ins code.Instructions, src []int) (code.Instr
 			break
 		}
 
-		// Peephole: OpDup followed immediately by OpPop -> cancel both out
-		if op == code.OpDup && i+insLen < len(ins) && code.Opcode(ins[i+insLen]) == code.OpPop {
+		// Peephole: OpDup followed immediately by OpPop -> cancel both out unless OpPop is a jump target.
+		if op == code.OpDup && i+insLen < len(ins) && code.Opcode(ins[i+insLen]) == code.OpPop && !jumpTargets[i+insLen] {
 			for k := 0; k < insLen+1; k++ {
 				offsetMap[i+k] = len(out)
 			}
@@ -385,11 +451,14 @@ func OptimizeBytecodeWithSourceMap(ins code.Instructions, src []int) (code.Instr
 		for _, w := range def.OperandWidths {
 			insLen += w
 		}
-		if op == code.OpJump || op == code.OpJumpNotTruthy || op == code.OpJumpTruthy || op == code.OpPushHandler || op == code.OpJumpNotNull || op == code.OpJumpNull {
-			if j+9 <= len(out) {
-				oldTarget := int(binary.BigEndian.Uint64(out[j+1:]))
-				if oldTarget <= len(ins) {
-					newTarget := offsetMap[oldTarget]
+		if j+insLen > len(out) {
+			break
+		}
+		if isJumpOpcode(op) && j+9 <= len(out) {
+			u := binary.BigEndian.Uint64(out[j+1:])
+			if u <= uint64(len(ins)) {
+				newTarget := offsetMap[int(u)]
+				if newTarget >= 0 && newTarget <= len(out) {
 					binary.BigEndian.PutUint64(out[j+1:], uint64(newTarget))
 				}
 			}

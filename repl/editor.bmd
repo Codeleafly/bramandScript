@@ -10,11 +10,10 @@ let run_editor_mode = fn(sess, init_cmd) {
 
     let default_save_path = "";
     let trimmed_cmd = trim(init_cmd);
-    if str_pkg.starts_with(trimmed_cmd, ":editor ") || str_pkg.starts_with(trimmed_cmd, ":edit ") {
-        let parts = split(trimmed_cmd, " ");
-        if len(parts) > 1 {
-            default_save_path = trim(parts[1]);
-        }
+    if str_pkg.starts_with(trimmed_cmd, ":editor ") {
+        default_save_path = trim(str_pkg.slice(trimmed_cmd, 8, len(trimmed_cmd)));
+    } else if str_pkg.starts_with(trimmed_cmd, ":edit ") {
+        default_save_path = trim(str_pkg.slice(trimmed_cmd, 6, len(trimmed_cmd)));
     }
 
     let buffer = "";
@@ -31,14 +30,20 @@ let run_editor_mode = fn(sess, init_cmd) {
         let trimmed_line = trim(line);
         if trimmed_line == ":done" || str_pkg.starts_with(trimmed_line, ":done ") || str_pkg.starts_with(trimmed_line, ":save ") {
             let save_path = default_save_path;
-            let parts = split(trimmed_line, " ");
-            if len(parts) > 1 && trim(parts[1]) != "" {
-                save_path = trim(parts[1]);
+            if str_pkg.starts_with(trimmed_line, ":done ") || str_pkg.starts_with(trimmed_line, ":save ") {
+                let candidate = trim(str_pkg.slice(trimmed_line, 6, len(trimmed_line)));
+                if candidate != "" {
+                    save_path = candidate;
+                }
             }
 
             if save_path != "" {
-                write_file(save_path, buffer);
-                println(fmt.c_green("[OK] ") + "Saved " + str(len(buffer)) + " bytes to " + save_path);
+                let write_res = write_file(save_path, buffer);
+                if type(write_res) == "ERROR" {
+                    println(fmt.c_red("✦ Save Error: ") + str(write_res));
+                } else {
+                    println(fmt.c_green("[OK] ") + "Saved " + str(len(buffer)) + " bytes to " + save_path);
+                }
             }
             break;
         }

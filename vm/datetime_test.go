@@ -101,7 +101,16 @@ func TestDatetimeStdModule(t *testing.T) {
 	if arr.Elements[2] != True {
 		t.Errorf("expected leap year true, got %v", arr.Elements[2])
 	}
-	if arr.Elements[3].(*object.Integer).Value != 1 && arr.Elements[3].(*object.Float).Value != 1.0 {
+	var totalHours float64
+	switch v := arr.Elements[3].(type) {
+	case *object.Integer:
+		totalHours = float64(v.Value)
+	case *object.Float:
+		totalHours = v.Value
+	default:
+		t.Fatalf("expected Integer or Float for total_hours, got %T (%v)", arr.Elements[3], arr.Elements[3])
+	}
+	if totalHours != 1.0 {
 		t.Errorf("expected 1 total_hour, got %v", arr.Elements[3])
 	}
 }

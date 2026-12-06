@@ -71,38 +71,56 @@ struct Decimal {
             if other.scale > s { s = other.scale; }
             if s < 6 { s = 6; }
         }
+        if s < 0 {
+            panic("Decimal: target_scale cannot be negative");
+        }
         let mode = round_mode;
         if mode == null { mode = ROUND_HALF_UP; }
 
-        let shift = s + other.scale - scale;
-        let num = value;
-        if shift > 0 {
-            num = num * _pow10(shift + 1);
-        } else if shift < 0 {
-            let factor = _pow10(-shift);
-            num = (num * 10) / factor;
-        } else {
-            num = num * 10;
+        if value == 0 {
+            return Decimal(0, s);
         }
 
-        let quo = num / other.value;
-        let rem = num % other.value;
-        let last_digit = quo % 10;
-        if last_digit < 0 { last_digit = -last_digit; }
-        let base_val = quo / 10;
+        let is_neg = (value < 0) != (other.value < 0);
+        let abs_v = value;
+        if abs_v < 0 { abs_v = -abs_v; }
+        let abs_o = other.value;
+        if abs_o < 0 { abs_o = -abs_o; }
+
+        let shift = s + other.scale - scale;
+        let num = abs_v;
+        let den = abs_o;
+        if shift > 0 {
+            num = abs_v * _pow10(shift);
+        } else if shift < 0 {
+            den = abs_o * _pow10(-shift);
+        }
+
+        let base_val = num / den;
+        let rem = num % den;
+        let twice_rem = rem * 2;
 
         if mode == ROUND_HALF_UP {
-            if last_digit >= 5 {
-                if base_val >= 0 { base_val = base_val + 1; }
-                else { base_val = base_val - 1; }
+            if twice_rem >= den {
+                base_val = base_val + 1;
+            }
+        } else if mode == ROUND_HALF_EVEN {
+            if twice_rem > den {
+                base_val = base_val + 1;
+            } else if twice_rem == den {
+                if (base_val % 2) != 0 {
+                    base_val = base_val + 1;
+                }
             }
         } else if mode == ROUND_UP {
-            if last_digit > 0 || rem != 0 {
-                if base_val >= 0 { base_val = base_val + 1; }
-                else { base_val = base_val - 1; }
+            if rem > 0 {
+                base_val = base_val + 1;
             }
         }
 
+        if is_neg && base_val != 0 {
+            base_val = -base_val;
+        }
         return Decimal(base_val, s);
     }
 
@@ -120,28 +138,44 @@ struct Decimal {
     }
 
     fn round(target_scale, round_mode) {
+        if target_scale < 0 {
+            panic("Decimal: target_scale cannot be negative");
+        }
         if scale <= target_scale {
             return Decimal(value, scale);
         }
         let mode = round_mode;
         if mode == null { mode = ROUND_HALF_UP; }
+        let is_neg = value < 0;
+        let abs_val = value;
+        if abs_val < 0 { abs_val = -abs_val; }
+
         let diff = scale - target_scale;
         let factor = _pow10(diff);
-        let quo = value / factor;
-        let rem = value % factor;
-        if rem < 0 { rem = -rem; }
-        let half = factor / 2;
+        let quo = abs_val / factor;
+        let rem = abs_val % factor;
+        let twice_rem = rem * 2;
 
         if mode == ROUND_HALF_UP {
-            if rem >= half {
-                if quo >= 0 { quo = quo + 1; }
-                else { quo = quo - 1; }
+            if twice_rem >= factor {
+                quo = quo + 1;
+            }
+        } else if mode == ROUND_HALF_EVEN {
+            if twice_rem > factor {
+                quo = quo + 1;
+            } else if twice_rem == factor {
+                if (quo % 2) != 0 {
+                    quo = quo + 1;
+                }
             }
         } else if mode == ROUND_UP {
             if rem > 0 {
-                if quo >= 0 { quo = quo + 1; }
-                else { quo = quo - 1; }
+                quo = quo + 1;
             }
+        }
+
+        if is_neg && quo != 0 {
+            quo = -quo;
         }
         return Decimal(quo, target_scale);
     }

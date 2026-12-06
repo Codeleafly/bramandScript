@@ -15,15 +15,26 @@ type taskGroupInstance struct {
 }
 
 func newTaskGroup() object.Object {
+	return newTaskGroupWithVM(GetActiveVM())
+}
+
+func newTaskGroupWithVM(vmCtx any) object.Object {
+	baseRunnerVM := snapshotExecutionVM(vmCtx)
 	tg := &taskGroupInstance{
 		tasks: make([]*object.Future, 0),
 	}
 
-	spawnFn := func(args ...object.Object) object.Object {
+	spawnFn := func(spawnCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "tg.spawn expects a callable argument"}
 		}
 		callable := args[0]
+		var callArgs []object.Object
+		if len(args) > 1 {
+			callArgs = make([]object.Object, len(args)-1)
+			copy(callArgs, args[1:])
+		}
+		runnerVM := mergeExecutionSnapshots(baseRunnerVM, snapshotExecutionVM(spawnCtx))
 		fut := object.NewFuture()
 
 		tg.mu.Lock()
@@ -44,11 +55,13 @@ func newTaskGroup() object.Object {
 			}
 			tg.mu.Unlock()
 
-			var callArgs []object.Object
-			if len(args) > 1 {
-				callArgs = args[1:]
+			var res object.Object
+			var err error
+			if runnerVM != nil {
+				res, err = runnerVM.ExecuteCallable(callable, callArgs...)
+			} else {
+				res, err = ExecuteCallable(callable, callArgs...)
 			}
-			res, err := ExecuteCallable(callable, callArgs...)
 			if err != nil {
 				tg.mu.Lock()
 				if !tg.cancelled {
@@ -63,6 +76,9 @@ func newTaskGroup() object.Object {
 				tg.mu.Unlock()
 				fut.Reject(err)
 			} else {
+				if res == nil {
+					res = Null
+				}
 				fut.Resolve(res)
 			}
 		}()
@@ -125,7 +141,7 @@ func newTaskGroup() object.Object {
 
 	cancelFn := func(args ...object.Object) object.Object {
 		reason := "task group cancelled"
-		if len(args) > 0 {
+		if len(args) > 0 && args[0] != nil {
 			reason = args[0].Inspect()
 		}
 		tg.mu.Lock()
@@ -160,7 +176,8 @@ func newTaskGroup() object.Object {
 		pairs[key.HashKey()] = object.HashPair{Key: key, Value: val}
 	}
 
-	insertMethod("spawn", spawnFn)
+	spawnKey := &object.String{Value: "spawn"}
+	pairs[spawnKey.HashKey()] = object.HashPair{Key: spawnKey, Value: newVMBuiltin(spawnFn)}
 	insertMethod("wait_all", waitAllFn)
 	insertMethod("wait_any", waitAnyFn)
 	insertMethod("cancel", cancelFn)
@@ -171,9 +188,7 @@ func newTaskGroup() object.Object {
 }
 
 func init() {
-	RegisterBuiltin("task_group", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			return newTaskGroup()
-		},
-	})
+	RegisterBuiltin("task_group", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		return newTaskGroupWithVM(vmCtx)
+	}))
 }

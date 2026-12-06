@@ -13,9 +13,10 @@ let ask = fn(message, default_val) {
     }
     p = p + ": ";
     let ans = input(p);
-    if ans == "" && default_val != null {
+    if (ans == null || ans == "") && default_val != null {
         return default_val;
     }
+    if ans == null { return ""; }
     return ans;
 };
 
@@ -27,7 +28,7 @@ let confirm = fn(message, default_yes) {
     }
     let p = color.BOLD + color.YELLOW + "✦ " + color.RESET + color.BOLD + message + color.RESET + color.GRAY + hint + color.RESET;
     let ans = input(p);
-    if ans == "" {
+    if ans == null || ans == "" {
         return default_yes == true;
     }
     let first = to_lower(trim(ans));
@@ -40,14 +41,16 @@ let secret = fn(message) {
     print(p);
 
     terminal.raw_mode(true);
+    defer terminal.raw_mode(false);
     let chars = "";
 
     while true {
-        let k = terminal.read_key();
-        if k == "\n" || k == "\r" || k == "enter" {
+        let k = terminal.read_key(50);
+        if k == "" {
+            continue;
+        } else if k == "\n" || k == "\r" || k == "enter" {
             break;
-        } else if k == "\x03" || k == "ctrl-c" {
-            terminal.raw_mode(false);
+        } else if k == "\x03" || k == "ctrl-c" || k == "ctrl_c" || k == "\x04" || k == "ctrl_d" {
             println("");
             return "";
         } else if k == "\x7f" || k == "\b" || k == "backspace" {
@@ -55,19 +58,24 @@ let secret = fn(message) {
                 chars = slice(chars, 0, len(chars) - 1);
                 print("\b \b");
             }
+        } else if k == "space" || k == " " {
+            chars = chars + " ";
+            print("*");
         } else if len(k) == 1 {
             chars = chars + k;
             print("*");
         }
     }
 
-    terminal.raw_mode(false);
     println("");
     return chars;
 };
 
 // Choose from an enumerated list of options
 let choose = fn(message, options, default_idx) {
+    if options == null || len(options) == 0 {
+        return -1;
+    }
     if default_idx == null { default_idx = 0; }
     println(color.BOLD + color.CYAN + "✦ " + color.RESET + color.BOLD + message + color.RESET);
 
@@ -86,12 +94,12 @@ let choose = fn(message, options, default_idx) {
     let prompt_text = color.GRAY + "Select option [1-" + len(options) + "] (default " + def_num + "): " + color.RESET;
     let ans = input(prompt_text);
 
-    if ans == "" {
+    if ans == null || ans == "" {
         return default_idx;
     }
 
     let parsed = int(ans);
-    if parsed >= 1 && parsed <= len(options) {
+    if type(parsed) == "INTEGER" && parsed >= 1 && parsed <= len(options) {
         return parsed - 1;
     }
     return default_idx;

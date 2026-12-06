@@ -2,6 +2,8 @@
 package go_std
 
 import (
+	"sync"
+
 	"bramandscript/object"
 )
 
@@ -12,10 +14,15 @@ type ModuleInfo struct {
 	Builtins    map[string]*object.Builtin
 }
 
-var modules = make(map[string]*ModuleInfo)
+var (
+	modulesMu sync.RWMutex
+	modules   = make(map[string]*ModuleInfo)
+)
 
 // RegisterModule registers a Go stdlib domain module.
 func RegisterModule(name, desc string, builtins map[string]*object.Builtin) {
+	modulesMu.Lock()
+	defer modulesMu.Unlock()
 	modules[name] = &ModuleInfo{
 		Name:        name,
 		Description: desc,
@@ -25,12 +32,16 @@ func RegisterModule(name, desc string, builtins map[string]*object.Builtin) {
 
 // GetModule returns a Go stdlib module by name.
 func GetModule(name string) (*ModuleInfo, bool) {
+	modulesMu.RLock()
+	defer modulesMu.RUnlock()
 	m, ok := modules[name]
 	return m, ok
 }
 
 // AllModules returns all registered Go stdlib modules.
 func AllModules() map[string]*ModuleInfo {
+	modulesMu.RLock()
+	defer modulesMu.RUnlock()
 	res := make(map[string]*ModuleInfo, len(modules))
 	for k, v := range modules {
 		res[k] = v

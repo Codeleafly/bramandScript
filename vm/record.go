@@ -84,7 +84,7 @@ func (rec *ExecutionRecorder) RecordStep(vm *VM, op code.Opcode, ip int) {
 		if frame.cl.Fn.Name != "" {
 			fnName = frame.cl.Fn.Name
 		}
-		if ip < len(frame.cl.Fn.SourceMap) {
+		if ip >= 0 && ip < len(frame.cl.Fn.SourceMap) {
 			line = frame.cl.Fn.SourceMap[ip]
 		}
 	}
@@ -95,7 +95,14 @@ func (rec *ExecutionRecorder) RecordStep(vm *VM, op code.Opcode, ip int) {
 	if vm.sp > 8 {
 		stackStart = vm.sp - 8
 	}
-	for i := stackStart; i < vm.sp; i++ {
+	if stackStart < 0 {
+		stackStart = 0
+	}
+	stackEnd := vm.sp
+	if stackEnd > len(vm.stack) {
+		stackEnd = len(vm.stack)
+	}
+	for i := stackStart; i < stackEnd; i++ {
 		if vm.stack[i] != nil {
 			stackSnap = append(stackSnap, vm.stack[i].Inspect())
 		}
@@ -196,6 +203,9 @@ func (d *ReplayDebugger) Current() *StepCheckpoint {
 	if d.Trace == nil || len(d.Trace.Steps) == 0 {
 		return nil
 	}
+	if d.CurrentIndex < 0 {
+		d.CurrentIndex = 0
+	}
 	if d.CurrentIndex >= len(d.Trace.Steps) {
 		d.CurrentIndex = len(d.Trace.Steps) - 1
 	}
@@ -284,9 +294,12 @@ func (d *ReplayDebugger) RunInteractive(in io.Reader, out io.Writer) error {
 		case "g", "goto":
 			if len(parts) >= 2 {
 				var target int
-				fmt.Sscanf(parts[1], "%d", &target)
-				d.Goto(target)
-				d.printCurrent(out)
+				if _, err := fmt.Sscanf(parts[1], "%d", &target); err != nil {
+					fmt.Fprintf(out, "Invalid step number: %q\n", parts[1])
+				} else {
+					d.Goto(target)
+					d.printCurrent(out)
+				}
 			} else {
 				fmt.Fprintln(out, "Usage: goto <step_number>")
 			}
@@ -303,7 +316,7 @@ func (d *ReplayDebugger) RunInteractive(in io.Reader, out io.Writer) error {
 			fmt.Fprintf(out, "Unknown command: %s. Type s, b, p, h, g <step>, or q.\n", cmd)
 		}
 	}
-	return nil
+	return scanner.Err()
 }
 
 func (d *ReplayDebugger) printCurrent(out io.Writer) {

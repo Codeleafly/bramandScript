@@ -440,3 +440,205 @@ func TestRegressionParserFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestParserAuditFixes(t *testing.T) {
+	t.Run("PARS01_ParenConditionsWithTrailingOps", func(t *testing.T) {
+		cases := []struct {
+			input    string
+			expected string
+		}{
+			{`if (a + 1) * 2 == 10 { return 1; }`, `if ((((a + 1) * 2) == 10))`},
+			{`while (x) && y { break; }`, `while (x && y)`},
+			{`if (a) { 1 } else if (b) && c { 2 }`, ``},
+		}
+		for _, tc := range cases {
+			p := New(lexer.New(tc.input))
+			prog := p.ParseProgram()
+			checkParserErrors(t, p)
+			if len(prog.Statements) != 1 {
+				t.Fatalf("%q: expected 1 statement, got %d", tc.input, len(prog.Statements))
+			}
+			if tc.input == `while (x) && y { break; }` {
+				ws, ok := prog.Statements[0].(*ast.WhileStatement)
+				if !ok || ws.Condition.String() != `(x && y)` {
+					t.Fatalf("unexpected while condition: %v", prog.Statements[0])
+				}
+			}
+		}
+	})
+
+	t.Run("PARS02_PostfixTryInsideTernaryAndPrecedence", func(t *testing.T) {
+		// cond ? foo()? : bar
+		p := New(lexer.New(`let r = cond ? foo()? : bar;`))
+		prog := p.ParseProgram()
+		checkParserErrors(t, p)
+		ls := prog.Statements[0].(*ast.LetStatement)
+		tern, ok := ls.Value.(*ast.TernaryExpression)
+		if !ok {
+			t.Fatalf("expected TernaryExpression, got %T", ls.Value)
+		}
+		if _, ok := tern.Consequence.(*ast.TryExpression); !ok {
+			t.Fatalf("expected TryExpression consequence, got %T", tern.Consequence)
+		}
+
+		// x()?.y
+		p = New(lexer.New(`let y = x()?.y;`))
+		prog = p.ParseProgram()
+		checkParserErrors(t, p)
+		ls = prog.Statements[0].(*ast.LetStatement)
+		if _, ok := ls.Value.(*ast.OptionalDotExpression); !ok {
+			t.Fatalf("expected OptionalDotExpression, got %T", ls.Value)
+		}
+
+		// Postfix ? higher precedence than + and !
+		p = New(lexer.New(`let s = 1 + foo()?; let n = !bar()?;`))
+		prog = p.ParseProgram()
+		checkParserErrors(t, p)
+		ls1 := prog.Statements[0].(*ast.LetStatement)
+		if ls1.Value.String() != "(1 + foo()?)" {
+			t.Fatalf("expected (1 + foo()?), got %q", ls1.Value.String())
+		}
+		ls2 := prog.Statements[1].(*ast.LetStatement)
+		if ls2.Value.String() != "(!bar()?)" {
+			t.Fatalf("expected (!bar()?), got %q", ls2.Value.String())
+		}
+
+		// Cross-statement boundary does not swallow next line's ternary
+		p = New(lexer.New("let a = foo()?\nlet b = cond ? 1 : 2"))
+		prog = p.ParseProgram()
+		checkParserErrors(t, p)
+		if len(prog.Statements) != 2 {
+			t.Fatalf("expected 2 statements, got %d", len(prog.Statements))
+		}
+	})
+
+	t.Run("PARS04_RejectKeywordVarsBadParamsDestructuringAndTrailingCommas", func(t *testing.T) {
+		badInputs := []string{
+			`let if = 1;`,
+			`const return = 2;`,
+			`let true = 3;`,
+			`fn f(if) { return 1; }`,
+			`fn f(123) { return 1; }`,
+			`fn f(a,) { return a; }`,
+			`foo(1,)`,
+			`[1, 2,]`,
+			`let [123] = arr;`,
+			`let [a b] = arr;`,
+			`let [if] = arr;`,
+			`let [a, b`,
+			`let (123) = tup;`,
+			`let {123} = obj;`,
+			`struct S { fn() {} }`,
+			`f"bad {1 2}"`,
+			`let x = +;`,
+			`if { }`,
+			`match { }`,
+		}
+		for _, src := range badInputs {
+			p := New(lexer.New(src))
+			prog := p.ParseProgram()
+			if len(p.Errors()) == 0 || len(p.SyntaxErrors) == 0 {
+				t.Errorf("expected syntax error for invalid input %q, got none (ast=%q)", src, prog.String())
+			}
+			// Ensure String() on partially parsed program never panics
+			_ = prog.String()
+		}
+
+		// Soft keywords required by language/stdlib compatibility: fn(yield) and let spawn
+		softCases := []string{
+			`let g = fn(yield) { yield 10; };`,
+			`let spawn = fn() { return 1; };`,
+		}
+		for _, src := range softCases {
+			p := New(lexer.New(src))
+			_ = p.ParseProgram()
+			checkParserErrors(t, p)
+		}
+	})
+
+	t.Run("InterpolatedNestedBackticksAndLineOffset", func(t *testing.T) {
+		p := New(lexer.New("let s = f\"a {`b ${x}`}\";"))
+		prog := p.ParseProgram()
+		checkParserErrors(t, p)
+		if len(prog.Statements) != 1 {
+			t.Fatalf("expected 1 statement, got %d", len(prog.Statements))
+		}
+
+		// Error on line 2 inside multi-line f-string reports line 2, not line 1
+		p = New(lexer.New("let s = f\"line1\nline2 {1 2}\";"))
+		_ = p.ParseProgram()
+		if len(p.SyntaxErrors) == 0 {
+			t.Fatal("expected syntax error for trailing token inside f-string")
+		}
+		if p.SyntaxErrors[0].Line != 2 {
+			t.Errorf("expected error on line 2, got line %d (%+v)", p.SyntaxErrors[0].Line, p.SyntaxErrors[0])
+		}
+	})
+}
+
+func TestParserAudit_TernaryWithPostfixTryFollowedByMinus(t *testing.T) {
+	// [PARS-02] Regression: postfix '?' followed by binary '-' (which also has a prefixParseFn)
+	// inside a ternary consequence must not consume the outer ternary ':'.
+	p := New(lexer.New(`let r = cond ? foo()? - 1 : bar;`))
+	prog := p.ParseProgram()
+	checkParserErrors(t, p)
+	if len(prog.Statements) != 1 {
+		t.Fatalf("expected 1 statement, got %d", len(prog.Statements))
+	}
+	ls, ok := prog.Statements[0].(*ast.LetStatement)
+	if !ok {
+		t.Fatalf("expected LetStatement, got %T", prog.Statements[0])
+	}
+	tern, ok := ls.Value.(*ast.TernaryExpression)
+	if !ok {
+		t.Fatalf("expected TernaryExpression, got %T (%s)", ls.Value, ls.Value.String())
+	}
+	infix, ok := tern.Consequence.(*ast.InfixExpression)
+	if !ok || infix.Operator != "-" {
+		t.Fatalf("expected InfixExpression '-' consequence, got %T (%s)", tern.Consequence, tern.Consequence.String())
+	}
+	if _, ok := infix.Left.(*ast.TryExpression); !ok {
+		t.Fatalf("expected TryExpression on left of '-', got %T", infix.Left)
+	}
+
+	// Additional [PARS-02] forms:
+	// 1. Ternary with unary -1
+	p = New(lexer.New(`let a = (x == 1) ? -1 : 1;`))
+	prog = p.ParseProgram()
+	checkParserErrors(t, p)
+	tern1, ok := prog.Statements[0].(*ast.LetStatement).Value.(*ast.TernaryExpression)
+	if !ok {
+		t.Fatalf("expected TernaryExpression for unary -1, got %T", prog.Statements[0])
+	}
+	if _, ok := tern1.Consequence.(*ast.PrefixExpression); !ok {
+		t.Fatalf("expected PrefixExpression '-' consequence, got %T", tern1.Consequence)
+	}
+
+	// 2. Top-level postfix '?' followed by binary '-'
+	p = New(lexer.New(`let b = a()? - 1;`))
+	prog = p.ParseProgram()
+	checkParserErrors(t, p)
+	infix2, ok := prog.Statements[0].(*ast.LetStatement).Value.(*ast.InfixExpression)
+	if !ok || infix2.Operator != "-" {
+		t.Fatalf("expected InfixExpression '-' for a()? - 1, got %T", prog.Statements[0])
+	}
+	if _, ok := infix2.Left.(*ast.TryExpression); !ok {
+		t.Fatalf("expected TryExpression on left of '-', got %T", infix2.Left)
+	}
+
+	// 3. Unparenthesized nested ternary with unary -1
+	p = New(lexer.New(`let c = cond ? b ? -1 : 1 : 99;`))
+	prog = p.ParseProgram()
+	checkParserErrors(t, p)
+	outer, ok := prog.Statements[0].(*ast.LetStatement).Value.(*ast.TernaryExpression)
+	if !ok {
+		t.Fatalf("expected outer TernaryExpression, got %T", prog.Statements[0])
+	}
+	inner, ok := outer.Consequence.(*ast.TernaryExpression)
+	if !ok {
+		t.Fatalf("expected inner TernaryExpression, got %T", outer.Consequence)
+	}
+	if _, ok := inner.Consequence.(*ast.PrefixExpression); !ok {
+		t.Fatalf("expected PrefixExpression '-1' in inner ternary, got %T", inner.Consequence)
+	}
+}

@@ -2,6 +2,8 @@ package vm
 
 import (
 	"fmt"
+	"sync"
+	"time"
 
 	"bramandscript/compiler"
 	"bramandscript/lexer"
@@ -11,86 +13,163 @@ import (
 
 // EvalSession maintains state across dynamic eval calls.
 type EvalSession struct {
-	SymbolTable *compiler.SymbolTable
-	Constants   []object.Object
-	Globals     []object.Object
+	mu            sync.Mutex
+	SymbolTable   *compiler.SymbolTable
+	Constants     []object.Object
+	Globals       []object.Object
+	Contracts     []*object.PackageContract
+	Perms         *Permissions
+	PermsExplicit bool
+	MaxSteps      uint64
+	Timeout       time.Duration
+	StartTime     time.Time
 }
 
 func (s *EvalSession) Type() object.ObjectType { return object.ObjectType("EVAL_SESSION") }
 func (s *EvalSession) Inspect() string         { return "eval_session()" }
 
+func collectVMContracts(v *VM) []*object.PackageContract {
+	if v == nil {
+		return nil
+	}
+	var out []*object.PackageContract
+	if len(v.activeContracts) > 0 {
+		out = append(out, v.activeContracts...)
+	}
+	for i := 0; i < v.framesIndex && i < len(v.frames); i++ {
+		if f := v.frames[i]; f != nil && f.contract != nil {
+			out = append(out, f.contract)
+		}
+	}
+	return out
+}
+
 func init() {
 	RegisterBuiltins(map[string]*object.Builtin{
-		"eval": {
-			Fn: func(args ...object.Object) object.Object {
-				if len(args) < 1 || len(args) > 2 {
-					return &object.Error{Message: fmt.Sprintf("eval expected 1 or 2 arguments (code string, [session]), got %d", len(args))}
-				}
-				str, ok := args[0].(*object.String)
-				if !ok {
-					return &object.Error{Message: fmt.Sprintf("eval argument must be STRING, got %s", args[0].Type())}
-				}
-				l := lexer.New(str.Value)
-				p := parser.New(l)
-				program := p.ParseProgram()
-				if len(p.Errors()) > 0 {
-					return &object.Error{Message: fmt.Sprintf("eval syntax error: %s", p.Errors()[0])}
-				}
+		"eval": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			if len(args) < 1 || len(args) > 2 {
+				return &object.Error{Message: fmt.Sprintf("eval expected 1 or 2 arguments (code string, [session]), got %d", len(args))}
+			}
+			str, ok := args[0].(*object.String)
+			if !ok {
+				return &object.Error{Message: fmt.Sprintf("eval argument must be STRING, got %s", args[0].Type())}
+			}
+			l := lexer.New(str.Value)
+			p := parser.New(l)
+			program := p.ParseProgram()
+			if len(p.Errors()) > 0 {
+				return &object.Error{Message: fmt.Sprintf("eval syntax error: %s", p.Errors()[0])}
+			}
 
-				var comp *compiler.Compiler
-				var sess *EvalSession
-				if len(args) == 2 {
-					var okSess bool
-					sess, okSess = args[1].(*EvalSession)
-					if !okSess {
-						return &object.Error{Message: fmt.Sprintf("eval session must be EVAL_SESSION, got %s", args[1].Type())}
+			var comp *compiler.Compiler
+			var sess *EvalSession
+			if len(args) == 2 {
+				var okSess bool
+				sess, okSess = args[1].(*EvalSession)
+				if !okSess {
+					return &object.Error{Message: fmt.Sprintf("eval session must be EVAL_SESSION, got %s", args[1].Type())}
+				}
+				sess.mu.Lock()
+				defer sess.mu.Unlock()
+				comp = compiler.NewWithState(sess.SymbolTable, sess.Constants)
+			} else {
+				comp = compiler.New()
+			}
+
+			err := comp.Compile(program)
+			if err != nil {
+				return &object.Error{Message: fmt.Sprintf("eval compile error: %s", err)}
+			}
+
+			bytecode := comp.Bytecode()
+			var childVM *VM
+			if sess != nil {
+				sess.Constants = bytecode.Constants
+				childVM = NewWithGlobalsStore(bytecode, sess.Globals)
+			} else {
+				childVM = New(bytecode)
+			}
+
+			// [SEC-02] Inherit package contracts, permissions, step limits, and timeouts
+			var parentVM *VM
+			if v, ok := vmCtx.(*VM); ok && v != nil {
+				parentVM = v
+			}
+
+			var inheritedContracts []*object.PackageContract
+			if sess != nil && len(sess.Contracts) > 0 {
+				inheritedContracts = append(inheritedContracts, sess.Contracts...)
+			}
+			if parentVM != nil {
+				inheritedContracts = append(inheritedContracts, collectVMContracts(parentVM)...)
+				if parentVM.perms != nil {
+					childVM.perms = parentVM.perms.clone()
+					childVM.permsExplicit = parentVM.permsExplicit
+				}
+				if parentVM.MaxSteps > 0 {
+					if parentVM.StepCount >= parentVM.MaxSteps {
+						return &object.Error{Message: fmt.Sprintf("eval runtime error: execution step limit exceeded (%d steps)", parentVM.MaxSteps)}
 					}
-					comp = compiler.NewWithState(sess.SymbolTable, sess.Constants)
-				} else {
-					comp = compiler.New()
+					childVM.MaxSteps = parentVM.MaxSteps - parentVM.StepCount
 				}
+				if parentVM.Timeout > 0 {
+					childVM.Timeout = parentVM.Timeout
+					childVM.StartTime = parentVM.StartTime
+				}
+			} else if sess != nil {
+				if sess.Perms != nil {
+					childVM.perms = sess.Perms.clone()
+					childVM.permsExplicit = sess.PermsExplicit
+				}
+				if sess.MaxSteps > 0 {
+					childVM.MaxSteps = sess.MaxSteps
+				}
+				if sess.Timeout > 0 {
+					childVM.Timeout = sess.Timeout
+					childVM.StartTime = sess.StartTime
+				}
+			}
+			childVM.activeContracts = inheritedContracts
 
-				err := comp.Compile(program)
-				if err != nil {
-					return &object.Error{Message: fmt.Sprintf("eval compile error: %s", err)}
-				}
+			err = childVM.Run()
+			if parentVM != nil && parentVM.MaxSteps > 0 {
+				parentVM.StepCount += childVM.StepCount
+			}
+			if sess != nil && childVM.globalsStore != nil {
+				sess.Globals = childVM.globalsStore.data
+			}
+			if err != nil {
+				return &object.Error{Message: fmt.Sprintf("eval runtime error: %s", err)}
+			}
 
-				bytecode := comp.Bytecode()
-				var childVM *VM
-				if sess != nil {
-					sess.Constants = bytecode.Constants
-					childVM = NewWithGlobalsStore(bytecode, sess.Globals)
-				} else {
-					childVM = New(bytecode)
+			res := childVM.LastPoppedStackElem()
+			if res == nil {
+				return Null
+			}
+			return res
+		}),
+		"create_session": newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+			symTable := compiler.NewSymbolTable()
+			for i, v := range compiler.Builtins {
+				symTable.DefineBuiltin(i, v.Name)
+			}
+			sess := &EvalSession{
+				SymbolTable: symTable,
+				Constants:   []object.Object{},
+				Globals:     make([]object.Object, GlobalsSize),
+			}
+			if parentVM, ok := vmCtx.(*VM); ok && parentVM != nil {
+				sess.Contracts = collectVMContracts(parentVM)
+				if parentVM.perms != nil {
+					sess.Perms = parentVM.perms.clone()
+					sess.PermsExplicit = parentVM.permsExplicit
 				}
-
-				prevVM := GetActiveVM()
-				err = childVM.Run()
-				SetActiveVM(prevVM)
-				if err != nil {
-					return &object.Error{Message: fmt.Sprintf("eval runtime error: %s", err)}
-				}
-
-				res := childVM.LastPoppedStackElem()
-				if res == nil {
-					return Null
-				}
-				return res
-			},
-		},
-		"create_session": {
-			Fn: func(args ...object.Object) object.Object {
-				symTable := compiler.NewSymbolTable()
-				for i, v := range compiler.Builtins {
-					symTable.DefineBuiltin(i, v.Name)
-				}
-				return &EvalSession{
-					SymbolTable: symTable,
-					Constants:   []object.Object{},
-					Globals:     make([]object.Object, GlobalsSize),
-				}
-			},
-		},
+				sess.MaxSteps = parentVM.MaxSteps
+				sess.Timeout = parentVM.Timeout
+				sess.StartTime = parentVM.StartTime
+			}
+			return sess
+		}),
 		"session_vars": {
 			Fn: func(args ...object.Object) object.Object {
 				if len(args) != 1 {
@@ -100,6 +179,8 @@ func init() {
 				if !ok {
 					return &object.Error{Message: fmt.Sprintf("argument must be EVAL_SESSION, got %s", args[0].Type())}
 				}
+				sess.mu.Lock()
+				defer sess.mu.Unlock()
 				pairs := make(map[object.HashKey]object.HashPair)
 				for name, sym := range sess.SymbolTable.Store() {
 					if sym.Scope == compiler.GlobalScope && sym.Index < len(sess.Globals) {

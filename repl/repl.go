@@ -4,6 +4,7 @@ import (
 	"embed"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -47,6 +48,23 @@ func Start(in io.Reader, out io.Writer) {
 	l := lexer.New(source)
 	p := parser.New(l)
 	prog := p.ParseProgram()
+	if len(p.SyntaxErrors) > 0 {
+		firstErr := p.SyntaxErrors[0]
+		diag := diagnostics.Diagnostic{
+			Filename: "repl/repl.bmd",
+			Source:   source,
+			Line:     firstErr.Line,
+			Col:      firstErr.Col,
+			Kind:     "SyntaxError",
+			Message:  firstErr.Message,
+			Hint:     diagnostics.GenerateHint(firstErr.Message),
+		}
+		fmt.Fprint(out, diag.Format())
+		return
+	} else if len(p.Errors()) > 0 {
+		fmt.Fprintf(out, "[ERROR] Failed to parse native REPL: %s\n", p.Errors()[0])
+		return
+	}
 	comp := compiler.New()
 	if useEmbedded {
 		comp.SetModuleFS(EmbeddedREPL, "repl")
@@ -80,7 +98,7 @@ func formatReplValueDepth(obj object.Object, depth int) string {
 		return fmt.Sprintf("%s%d%s", diagnostics.ColorYellow, o.Value, diagnostics.ColorReset)
 	case *object.Float:
 		s := strconv.FormatFloat(o.Value, 'f', -1, 64)
-		if !strings.Contains(s, ".") {
+		if !math.IsNaN(o.Value) && !math.IsInf(o.Value, 0) && !strings.Contains(s, ".") {
 			s += ".0"
 		}
 		return fmt.Sprintf("%s%s%s", diagnostics.ColorYellow, s, diagnostics.ColorReset)
@@ -110,33 +128,41 @@ func formatReplValueDepth(obj object.Object, depth int) string {
 		return fmt.Sprintf("%s%s%s", diagnostics.ColorCyan, o.Inspect(), diagnostics.ColorReset)
 	case *object.Array:
 		o.Mu.RLock()
-		defer o.Mu.RUnlock()
-		if len(o.Elements) == 0 {
+		snapshot := make([]object.Object, len(o.Elements))
+		copy(snapshot, o.Elements)
+		o.Mu.RUnlock()
+		if len(snapshot) == 0 {
 			return "[]"
 		}
-		var elems []string
-		for _, el := range o.Elements {
+		elems := make([]string, 0, len(snapshot))
+		for _, el := range snapshot {
 			elems = append(elems, formatReplValueDepth(el, depth+1))
 		}
 		return fmt.Sprintf("[%s]", strings.Join(elems, ", "))
 	case *object.Hash:
 		o.Mu.RLock()
-		defer o.Mu.RUnlock()
-
-		// Check if it's a struct instance
+		pairsSnapshot := make([]object.HashPair, 0, len(o.Pairs))
+		for _, pair := range o.Pairs {
+			pairsSnapshot = append(pairsSnapshot, pair)
+		}
 		structNameKey := (&object.String{Value: "__struct__"}).HashKey()
-		if structPair, isStruct := o.Pairs[structNameKey]; isStruct {
+		structPair, isStruct := o.Pairs[structNameKey]
+		o.Mu.RUnlock()
+
+		if isStruct {
 			structName := ""
 			if strObj, ok := structPair.Value.(*object.String); ok {
 				structName = strObj.Value
 			}
 			var fields []string
-			for _, pair := range o.Pairs {
-				keyStr := ""
-				if sKey, ok := pair.Key.(*object.String); ok {
-					keyStr = sKey.Value
-				} else {
-					keyStr = pair.Key.Inspect()
+			for _, pair := range pairsSnapshot {
+				keyStr := "null"
+				if pair.Key != nil {
+					if sKey, ok := pair.Key.(*object.String); ok {
+						keyStr = sKey.Value
+					} else {
+						keyStr = pair.Key.Inspect()
+					}
 				}
 				if strings.HasPrefix(keyStr, "__") {
 					continue
@@ -156,11 +182,11 @@ func formatReplValueDepth(obj object.Object, depth int) string {
 			}
 		}
 
-		if len(o.Pairs) == 0 {
+		if len(pairsSnapshot) == 0 {
 			return "{}"
 		}
-		var pairs []string
-		for _, pair := range o.Pairs {
+		pairs := make([]string, 0, len(pairsSnapshot))
+		for _, pair := range pairsSnapshot {
 			keyStr := formatReplValueDepth(pair.Key, depth+1)
 			valStr := formatReplValueDepth(pair.Value, depth+1)
 			pairs = append(pairs, fmt.Sprintf("%s: %s", keyStr, valStr))

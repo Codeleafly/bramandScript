@@ -14,26 +14,32 @@ type StreamProducer func(emit func(val object.Object) bool, done func())
 // streamInstance represents an active or pipeline reactive stream.
 type streamInstance struct {
 	producer StreamProducer
+	runnerVM *VM
 }
 
-func newStreamInstance(producer StreamProducer) *streamInstance {
-	return &streamInstance{producer: producer}
+func newStreamInstance(producer StreamProducer, runnerVM *VM) *streamInstance {
+	return &streamInstance{producer: producer, runnerVM: runnerVM}
 }
-
-var streamRegistry sync.Map
 
 // createStreamObject constructs the BramandScript Hash object representing a Stream.
 func createStreamObject(s *streamInstance) *object.Hash {
 	h := &object.Hash{
-		Pairs: make(map[object.HashKey]object.HashPair),
+		Pairs:    make(map[object.HashKey]object.HashPair),
+		Internal: s,
 	}
-	streamRegistry.Store(h, s)
 
 	setMethod := func(name string, fn func(args ...object.Object) object.Object) {
 		k := &object.String{Value: name}
 		h.Pairs[k.HashKey()] = object.HashPair{
 			Key:   k,
 			Value: &object.Builtin{Fn: fn},
+		}
+	}
+	setVMMethod := func(name string, fn func(callCtx any, args ...object.Object) object.Object) {
+		k := &object.String{Value: name}
+		h.Pairs[k.HashKey()] = object.HashPair{
+			Key:   k,
+			Value: newVMBuiltin(fn),
 		}
 	}
 
@@ -66,16 +72,18 @@ func createStreamObject(s *streamInstance) *object.Hash {
 	setMethod("to_array", collectFn)
 
 	// 2. subscribe(observer) with backpressure
-	setMethod("subscribe", func(args ...object.Object) object.Object {
+	setVMMethod("subscribe", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.subscribe expects at least 1 argument (observer or callback)"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 
 		var nextFn object.Object
 		var errFn object.Object
 		var compFn object.Object
 
 		if obsHash, ok := args[0].(*object.Hash); ok {
+			obsHash.Mu.RLock()
 			for _, pair := range obsHash.Pairs {
 				k := pair.Key.Inspect()
 				if k == "next" {
@@ -86,6 +94,7 @@ func createStreamObject(s *streamInstance) *object.Hash {
 					compFn = pair.Value
 				}
 			}
+			obsHash.Mu.RUnlock()
 		} else {
 			nextFn = args[0]
 			if len(args) >= 2 {
@@ -184,11 +193,11 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				mu.Unlock()
 
 				if nextFn != nil {
-					res, err := ExecuteCallable(nextFn, val)
+					res, err := vmExecuteCallable(opVM, nextFn, val)
 					if err != nil && errFn != nil {
-						_, _ = ExecuteCallable(errFn, &object.String{Value: err.Error()})
+						_, _ = vmExecuteCallable(opVM, errFn, &object.String{Value: err.Error()})
 					} else if errObj, ok := res.(*object.Error); ok && errFn != nil {
-						_, _ = ExecuteCallable(errFn, errObj)
+						_, _ = vmExecuteCallable(opVM, errFn, errObj)
 					}
 				}
 				return true
@@ -197,7 +206,7 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				isCanc := cancelled
 				mu.Unlock()
 				if !isCanc && compFn != nil {
-					_, _ = ExecuteCallable(compFn)
+					_, _ = vmExecuteCallable(opVM, compFn)
 				}
 			})
 		}()
@@ -236,46 +245,49 @@ func createStreamObject(s *streamInstance) *object.Hash {
 	})
 
 	// 4. map(fn)
-	setMethod("map", func(args ...object.Object) object.Object {
+	setVMMethod("map", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.map expects a mapper function"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		mapper := args[0]
 		newProd := func(emit func(val object.Object) bool, done func()) {
 			s.producer(func(val object.Object) bool {
-				mapped, err := ExecuteCallable(mapper, val)
+				mapped, err := vmExecuteCallable(opVM, mapper, val)
 				if err != nil {
 					mapped = &object.Error{Message: err.Error()}
 				}
 				return emit(mapped)
 			}, done)
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 5. filter(fn)
-	setMethod("filter", func(args ...object.Object) object.Object {
+	setVMMethod("filter", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.filter expects a predicate function"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		pred := args[0]
 		newProd := func(emit func(val object.Object) bool, done func()) {
 			s.producer(func(val object.Object) bool {
-				res, err := ExecuteCallable(pred, val)
+				res, err := vmExecuteCallable(opVM, pred, val)
 				if err == nil && isTruthy(res) {
 					return emit(val)
 				}
 				return true
 			}, done)
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 6. take(n)
-	setMethod("take", func(args ...object.Object) object.Object {
+	setVMMethod("take", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.take expects integer n"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		maxCount := int64(0)
 		if intObj, ok := args[0].(*object.Integer); ok {
 			maxCount = intObj.Value
@@ -294,14 +306,15 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				return keepGoing
 			}, done)
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 7. take_while(fn)
-	setMethod("take_while", func(args ...object.Object) object.Object {
+	setVMMethod("take_while", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.take_while expects a predicate function"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		pred := args[0]
 		newProd := func(emit func(val object.Object) bool, done func()) {
 			stopped := false
@@ -309,7 +322,7 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				if stopped {
 					return false
 				}
-				res, err := ExecuteCallable(pred, val)
+				res, err := vmExecuteCallable(opVM, pred, val)
 				if err != nil || !isTruthy(res) {
 					stopped = true
 					return false
@@ -317,14 +330,15 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				return emit(val)
 			}, done)
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 8. skip(n) / drop(n)
-	skipFn := func(args ...object.Object) object.Object {
+	skipFn := func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.skip expects integer n"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		skipCount := int64(0)
 		if intObj, ok := args[0].(*object.Integer); ok {
 			skipCount = intObj.Value
@@ -339,16 +353,17 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				return emit(val)
 			}, done)
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	}
-	setMethod("skip", skipFn)
-	setMethod("drop", skipFn)
+	setVMMethod("skip", skipFn)
+	setVMMethod("drop", skipFn)
 
 	// 9. reduce(fn, initial)
-	setMethod("reduce", func(args ...object.Object) object.Object {
+	setVMMethod("reduce", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.reduce expects at least a reducer function"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		reducer := args[0]
 		var acc object.Object
 		hasAcc := false
@@ -366,7 +381,7 @@ func createStreamObject(s *streamInstance) *object.Hash {
 					hasAcc = true
 					return true
 				}
-				nextAcc, err := ExecuteCallable(reducer, acc, val)
+				nextAcc, err := vmExecuteCallable(opVM, reducer, acc, val)
 				if err != nil {
 					acc = &object.Error{Message: err.Error()}
 					return false
@@ -384,16 +399,17 @@ func createStreamObject(s *streamInstance) *object.Hash {
 	})
 
 	// 10. for_each(fn)
-	setMethod("for_each", func(args ...object.Object) object.Object {
+	setVMMethod("for_each", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "stream.for_each expects a callback function"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		cb := args[0]
 		doneCh := make(chan struct{})
 		go func() {
 			defer close(doneCh)
 			s.producer(func(val object.Object) bool {
-				_, _ = ExecuteCallable(cb, val)
+				_, _ = vmExecuteCallable(opVM, cb, val)
 				return true
 			}, func() {})
 		}()
@@ -447,10 +463,11 @@ func createStreamObject(s *streamInstance) *object.Hash {
 	})
 
 	// 14. pipe(op1, op2, ...)
-	setMethod("pipe", func(args ...object.Object) object.Object {
+	setVMMethod("pipe", func(callCtx any, args ...object.Object) object.Object {
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		current := object.Object(h)
 		for _, op := range args {
-			res, err := ExecuteCallable(op, current)
+			res, err := vmExecuteCallable(opVM, op, current)
 			if err != nil {
 				return &object.Error{Message: err.Error()}
 			}
@@ -460,10 +477,11 @@ func createStreamObject(s *streamInstance) *object.Hash {
 	})
 
 	// 15. debounce(ms) (Task 14)
-	setMethod("debounce", func(args ...object.Object) object.Object {
+	setVMMethod("debounce", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "debounce requires delay in milliseconds"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		ms := int64(100)
 		if intObj, ok := args[0].(*object.Integer); ok {
 			ms = intObj.Value
@@ -513,14 +531,15 @@ func createStreamObject(s *streamInstance) *object.Hash {
 			}, finish)
 			<-doneCh
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 16. throttle(ms) (Task 14)
-	setMethod("throttle", func(args ...object.Object) object.Object {
+	setVMMethod("throttle", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "throttle requires interval in milliseconds"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		ms := int64(100)
 		if intObj, ok := args[0].(*object.Integer); ok {
 			ms = intObj.Value
@@ -539,14 +558,15 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				return true // suppress emission within window
 			}, done)
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 17. window(size) (Task 14)
-	setMethod("window", func(args ...object.Object) object.Object {
+	setVMMethod("window", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "window requires size integer"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		size := int64(1)
 		if intObj, ok := args[0].(*object.Integer); ok && intObj.Value > 0 {
 			size = intObj.Value
@@ -580,14 +600,15 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				done()
 			})
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 18. sample(ms) (Task 14)
-	setMethod("sample", func(args ...object.Object) object.Object {
+	setVMMethod("sample", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "sample requires interval in milliseconds"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		ms := int64(100)
 		if intObj, ok := args[0].(*object.Integer); ok {
 			ms = intObj.Value
@@ -637,15 +658,16 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				done()
 			})
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 19. merge(other) (Task 15)
-	setMethod("merge", func(args ...object.Object) object.Object {
+	setVMMethod("merge", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "merge requires another stream"}
 		}
-		otherStream := extractStreamInstance(args[0])
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
+		otherStream := extractStreamInstance(args[0], opVM)
 		if otherStream == nil {
 			return &object.Error{Message: "argument to merge must be a stream"}
 		}
@@ -681,15 +703,16 @@ func createStreamObject(s *streamInstance) *object.Hash {
 			wg.Wait()
 			done()
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 20. zip(other) (Task 15)
-	setMethod("zip", func(args ...object.Object) object.Object {
+	setVMMethod("zip", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "zip requires another stream"}
 		}
-		otherStream := extractStreamInstance(args[0])
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
+		otherStream := extractStreamInstance(args[0], opVM)
 		if otherStream == nil {
 			return &object.Error{Message: "argument to zip must be a stream"}
 		}
@@ -764,15 +787,16 @@ func createStreamObject(s *streamInstance) *object.Hash {
 				}
 			}
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 21. concat(other) (Task 15)
-	setMethod("concat", func(args ...object.Object) object.Object {
+	setVMMethod("concat", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "concat requires another stream"}
 		}
-		otherStream := extractStreamInstance(args[0])
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
+		otherStream := extractStreamInstance(args[0], opVM)
 		if otherStream == nil {
 			return &object.Error{Message: "argument to concat must be a stream"}
 		}
@@ -793,14 +817,15 @@ func createStreamObject(s *streamInstance) *object.Hash {
 			}
 			done()
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	// 22. switch_map(fn) (Task 15)
-	setMethod("switch_map", func(args ...object.Object) object.Object {
+	setVMMethod("switch_map", func(callCtx any, args ...object.Object) object.Object {
 		if len(args) < 1 {
 			return &object.Error{Message: "switch_map requires mapping function that returns a stream"}
 		}
+		opVM := mergeExecutionSnapshots(s.runnerVM, snapshotExecutionVM(callCtx))
 		fn := args[0]
 		newProd := func(emit func(val object.Object) bool, done func()) {
 			var mu sync.Mutex
@@ -808,11 +833,11 @@ func createStreamObject(s *streamInstance) *object.Hash {
 			var currentWg sync.WaitGroup
 
 			s.producer(func(val object.Object) bool {
-				innerObj, err := ExecuteCallable(fn, val)
+				innerObj, err := vmExecuteCallable(opVM, fn, val)
 				if err != nil {
 					return emit(&object.Error{Message: err.Error()})
 				}
-				innerStream := extractStreamInstance(innerObj)
+				innerStream := extractStreamInstance(innerObj, opVM)
 				if innerStream == nil {
 					return emit(&object.Error{Message: "switch_map transform must return a stream"})
 				}
@@ -846,22 +871,25 @@ func createStreamObject(s *streamInstance) *object.Hash {
 			currentWg.Wait()
 			done()
 		}
-		return createStreamObject(newStreamInstance(newProd))
+		return createStreamObject(newStreamInstance(newProd, opVM))
 	})
 
 	return h
 }
 
 // extractStreamInstance extracts the underlying streamInstance from an object.Hash or returns nil.
-func extractStreamInstance(obj object.Object) *streamInstance {
-	if val, ok := streamRegistry.Load(obj); ok {
-		return val.(*streamInstance)
-	}
-
+func extractStreamInstance(obj object.Object, runnerVM *VM) *streamInstance {
 	if hash, ok := obj.(*object.Hash); ok {
+		hash.Mu.RLock()
+		if si, ok := hash.Internal.(*streamInstance); ok && si != nil {
+			hash.Mu.RUnlock()
+			return si
+		}
 		// If it has subscribe, we can wrap its subscribe method as a streamInstance
 		subKey := (&object.String{Value: "subscribe"}).HashKey()
-		if pair, exists := hash.Pairs[subKey]; exists {
+		pair, exists := hash.Pairs[subKey]
+		hash.Mu.RUnlock()
+		if exists {
 			subFn := pair.Value
 			return newStreamInstance(func(emit func(val object.Object) bool, done func()) {
 				doneCh := make(chan struct{})
@@ -888,10 +916,10 @@ func extractStreamInstance(obj object.Object) *streamInstance {
 						return Null
 					},
 				})
-				_, _ = ExecuteCallable(subFn, observer)
+				_, _ = vmExecuteCallable(runnerVM, subFn, observer)
 				<-doneCh
 				done()
-			})
+			}, runnerVM)
 		}
 	}
 	return nil
@@ -899,11 +927,17 @@ func extractStreamInstance(obj object.Object) *streamInstance {
 
 // NativeStreamBuiltin implements the stream(source) builtin function.
 func NativeStreamBuiltin(args ...object.Object) object.Object {
+	return NativeStreamBuiltinWithVM(GetActiveVM(), args...)
+}
+
+// NativeStreamBuiltinWithVM implements the stream(source) builtin function with explicit VM context.
+func NativeStreamBuiltinWithVM(vmCtx any, args ...object.Object) object.Object {
+	runnerVM := snapshotExecutionVM(vmCtx)
 	if len(args) == 0 || args[0] == Null {
 		// Empty stream
 		return createStreamObject(newStreamInstance(func(emit func(val object.Object) bool, done func()) {
 			done()
-		}))
+		}, runnerVM))
 	}
 
 	arg := args[0]
@@ -922,7 +956,7 @@ func NativeStreamBuiltin(args ...object.Object) object.Object {
 			}
 			done()
 		}
-		return createStreamObject(newStreamInstance(prod))
+		return createStreamObject(newStreamInstance(prod, runnerVM))
 
 	case *object.Channel:
 		prod := func(emit func(val object.Object) bool, done func()) {
@@ -937,7 +971,7 @@ func NativeStreamBuiltin(args ...object.Object) object.Object {
 			}
 			done()
 		}
-		return createStreamObject(newStreamInstance(prod))
+		return createStreamObject(newStreamInstance(prod, runnerVM))
 
 	default:
 		// Callable producer: fn(emit, done)
@@ -959,14 +993,12 @@ func NativeStreamBuiltin(args ...object.Object) object.Object {
 					return Null
 				},
 			}
-			_, _ = ExecuteCallable(src, emitBuiltin, doneBuiltin)
+			_, _ = vmExecuteCallable(runnerVM, src, emitBuiltin, doneBuiltin)
 		}
-		return createStreamObject(newStreamInstance(prod))
+		return createStreamObject(newStreamInstance(prod, runnerVM))
 	}
 }
 
 func init() {
-	RegisterBuiltin("stream", &object.Builtin{
-		Fn: NativeStreamBuiltin,
-	})
+	RegisterBuiltin("stream", newVMBuiltin(NativeStreamBuiltinWithVM))
 }

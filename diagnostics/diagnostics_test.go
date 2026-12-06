@@ -101,3 +101,88 @@ func TestDiagnosticOperatorSpansAndHints(t *testing.T) {
 		t.Errorf("expected null call hint to mention optional chaining, got: %s", nullHint)
 	}
 }
+
+func TestDiagnosticAuditEdgeCases(t *testing.T) {
+	t.Run("TabAndUnicodeCaretAlignment", func(t *testing.T) {
+		// Tab expands to 4 spaces; "संदेश" is 5 runes (15 bytes).
+		// Token "bad_var" starts at rune col 16: "\tlet संदेश = bad_var"
+		// Runes: '\t'(1), 'l'(2), 'e'(3), 't'(4), ' '(5), 'स'(6), 'ं'(7), 'द'(8), 'े'(9), 'श'(10), ' '(11), '='(12), ' '(13), 'b'(14)
+		line := "\tlet संदेश = bad_var"
+		d := Diagnostic{
+			Filename: "unicode.bmd",
+			Source:   line,
+			Line:     1,
+			Col:      14,
+			Kind:     "CompileError",
+			Message:  "undefined variable 'bad_var'",
+		}
+		formatted := d.Format()
+		// Strip ANSI color codes for exact caret alignment check
+		clean := stripANSI(formatted)
+		lines := strings.Split(clean, "\n")
+		var codeLine, caretLine string
+		for _, l := range lines {
+			if strings.Contains(l, "bad_var") && strings.Contains(l, "|") {
+				codeLine = l
+			}
+			if strings.Contains(l, "^") {
+				caretLine = l
+			}
+		}
+		if codeLine == "" || caretLine == "" {
+			t.Fatalf("missing codeLine or caretLine in:\n%s", clean)
+		}
+		codeIdx := strings.Index(codeLine, "bad_var")
+		caretIdx := strings.Index(caretLine, "^~~~~~~")
+		// Convert byte indices to rune indices because codeLine contains multi-byte runes before bad_var
+		codeRuneIdx := len([]rune(codeLine[:codeIdx]))
+		caretRuneIdx := len([]rune(caretLine[:caretIdx]))
+		if codeRuneIdx != caretRuneIdx {
+			t.Fatalf("caret misaligned: bad_var at rune %d, caret at rune %d\ncode : %q\ncaret: %q",
+				codeRuneIdx, caretRuneIdx, codeLine, caretLine)
+		}
+	})
+
+	t.Run("FormatDoesNotMutateSource", func(t *testing.T) {
+		d := Diagnostic{
+			Filename: "diagnostics.go",
+			Source:   "",
+			Line:     1,
+			Col:      1,
+			Kind:     "SyntaxError",
+			Message:  "test",
+		}
+		_ = d.Format()
+		if d.Source != "" {
+			t.Fatalf("Format() mutated d.Source")
+		}
+	})
+
+	t.Run("ExtractQuotedGuards", func(t *testing.T) {
+		if got := extractQuoted("undefined variable 'foo'."); got != "foo" {
+			t.Errorf("extractQuoted with trailing dot = %q, want \"foo\"", got)
+		}
+		if got := extractQuoted("it's an undefined variable 'bar'!"); got != "bar" {
+			t.Errorf("extractQuoted after contraction = %q, want \"bar\"", got)
+		}
+		if got := extractQuoted("lone ' quote"); got != "" {
+			t.Errorf("extractQuoted lone quote = %q, want empty", got)
+		}
+	})
+}
+
+func stripANSI(s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\033' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && s[j] != 'm' {
+				j++
+			}
+			i = j
+			continue
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}

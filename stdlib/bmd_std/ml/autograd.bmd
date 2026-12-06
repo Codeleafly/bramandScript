@@ -2,11 +2,14 @@
 // Scalar reverse-mode automatic differentiation engine (computation graph, backpropagation)
 // and deep learning primitives (Neuron, Layer, Multi-Layer Perceptron, Optimizer).
 
+let val_id_mu = mutex();
 let val_id_counter = 1;
 
 let get_next_val_id = fn() {
+    val_id_mu.lock();
     let id = "val_" + val_id_counter;
     val_id_counter = val_id_counter + 1;
+    val_id_mu.unlock();
     return id;
 };
 
@@ -75,8 +78,17 @@ new_value = fn(data, _prev, _op) {
 
     node["pow_val"] = fn(n) {
         let power_num = n * 1.0;
+        if node["data"] == 0.0 && power_num < 0.0 {
+            panic("autograd.pow_val: 0.0 cannot be raised to a negative power");
+        }
         let out = new_value(pow(node["data"], power_num), [node], "^");
         out["_backward"] = fn() {
+            if node["data"] == 0.0 && power_num <= 1.0 {
+                if power_num == 1.0 {
+                    node["grad"] = node["grad"] + out["grad"];
+                }
+                return null;
+            }
             node["grad"] = node["grad"] + (power_num * pow(node["data"], power_num - 1.0) * out["grad"]);
         };
         return out;
@@ -162,11 +174,15 @@ struct Neuron {
     nonlin,
 
     fn call(inputs) {
+        let in_arr = inputs;
+        if type(in_arr) != "ARRAY" {
+            in_arr = [in_arr];
+        }
         let act = bias;
         let i = 0;
-        while i < len(weights) && i < len(inputs) {
+        while i < len(weights) && i < len(in_arr) {
             let w = weights[i];
-            let x = wrap_value(inputs[i]);
+            let x = wrap_value(in_arr[i]);
             act = act.add(w.mul(x));
             i = i + 1;
         }
@@ -203,13 +219,17 @@ struct Neuron {
     }
 }
 
+let ml_rng_mu = mutex();
 let ml_rng_seed = 123456789;
 let ml_rand = fn() {
+    ml_rng_mu.lock();
     ml_rng_seed = (ml_rng_seed * 1103515245 + 12345) % 2147483648;
     if ml_rng_seed < 0 {
         ml_rng_seed = 0 - ml_rng_seed;
     }
-    return ((ml_rng_seed % 1000) / 1000.0) - 0.5;
+    let r = ((ml_rng_seed % 1000) / 1000.0) - 0.5;
+    ml_rng_mu.unlock();
+    return r;
 };
 
 let new_neuron = fn(nin, nonlin) {
@@ -235,9 +255,6 @@ struct Layer {
         while i < len(neurons) {
             outs = outs + [neurons[i].call(inputs)];
             i = i + 1;
-        }
-        if len(outs) == 1 {
-            return outs[0];
         }
         return outs;
     }
@@ -287,10 +304,16 @@ struct MLP {
 
     fn call(inputs) {
         let curr = inputs;
+        if type(curr) != "ARRAY" {
+            curr = [curr];
+        }
         let i = 0;
         while i < len(layers) {
             curr = layers[i].call(curr);
             i = i + 1;
+        }
+        if type(curr) == "ARRAY" && len(curr) == 1 {
+            return curr[0];
         }
         return curr;
     }

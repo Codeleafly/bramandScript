@@ -9,18 +9,30 @@ let starts_with = fn(s, prefix) {
     return slice(s, 0, len(prefix)) == prefix;
 };
 
+let MAX_HEADER_BYTES = 65536;
+let MAX_BODY_BYTES = 33554432;
+
 let handle_client_connection = fn(conn, handler) {
     // Set 10-second idle timeout for request reception
     tcp_set_timeout(conn, 10000);
+    let is_sent = false;
+    defer fn() {
+        if (!is_sent) {
+            tcp_close(conn);
+        }
+    }();
 
     let raw_req = tcp_read(conn, 4096);
     if (raw_req == null || type(raw_req) == "ERROR" || len(raw_req) == 0) {
-        tcp_close(conn);
         return;
     }
 
-    // Accumulate header bytes until double newline delimiter is found
+    // Accumulate header bytes until double newline delimiter is found (with size bound)
     while (!contains(raw_req, "\r\n\r\n") && !contains(raw_req, "\n\n")) {
+        if (len(bytes(raw_req)) > MAX_HEADER_BYTES) {
+            tcp_write(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
         let chunk = tcp_read(conn, 4096);
         if (chunk == null || type(chunk) == "ERROR" || len(chunk) == 0) {
             break;
@@ -28,21 +40,57 @@ let handle_client_connection = fn(conn, handler) {
         raw_req = raw_req + chunk;
     }
 
-    let parsed = parser.parse_request(raw_req);
-    if (parsed == null) {
-        tcp_close(conn);
+    if (len(bytes(raw_req)) > MAX_HEADER_BYTES && !contains(raw_req, "\r\n\r\n") && !contains(raw_req, "\n\n")) {
+        tcp_write(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
-    // Read full body if content-length header was specified
-    if (parsed["headers"]["content-length"] != null) {
-        let expected_len = int(parsed["headers"]["content-length"]);
-        while (len(parsed["body"]) < expected_len) {
+    let hdr_split = parser.find_header_split(raw_req);
+    if (len(bytes(hdr_split[0])) > MAX_HEADER_BYTES) {
+        tcp_write(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+
+    let parsed = parser.parse_request(raw_req);
+    if (parsed == null) {
+        return;
+    }
+
+    // Read full body if Transfer-Encoding: chunked or Content-Length was specified (measured in bytes)
+    let te = parsed["headers"]["transfer-encoding"];
+    if (te != null && contains(to_lower(te), "chunked")) {
+        let raw_body_buf = hdr_split[1];
+        let chunk_dec = parser.decode_chunked_with_status(raw_body_buf);
+        while (!chunk_dec["complete"] && len(bytes(raw_body_buf)) < MAX_BODY_BYTES) {
             let chunk = tcp_read(conn, 4096);
             if (chunk == null || type(chunk) == "ERROR" || len(chunk) == 0) {
                 break;
             }
-            parsed["body"] = parsed["body"] + chunk;
+            raw_body_buf = raw_body_buf + chunk;
+            chunk_dec = parser.decode_chunked_with_status(raw_body_buf);
+        }
+        parsed["body"] = chunk_dec["body"];
+    } else if (parsed["headers"]["content-length"] != null) {
+        let expected_len = int(trim(parsed["headers"]["content-length"]));
+        if (type(expected_len) == "INTEGER" && expected_len > 0) {
+            if (expected_len > MAX_BODY_BYTES) {
+                tcp_write(conn, "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            let body_buf = hdr_split[1];
+            while (len(bytes(body_buf)) < expected_len) {
+                let chunk = tcp_read(conn, 4096);
+                if (chunk == null || type(chunk) == "ERROR" || len(chunk) == 0) {
+                    break;
+                }
+                body_buf = body_buf + chunk;
+            }
+            let body_bytes = bytes(body_buf);
+            if (len(body_bytes) > expected_len) {
+                parsed["body"] = slice(body_bytes, 0, expected_len).to_string();
+            } else {
+                parsed["body"] = body_buf;
+            }
         }
     }
 
@@ -71,7 +119,6 @@ let handle_client_connection = fn(conn, handler) {
     // Construct Response Object
     let res_status = 200;
     let res_headers = {};
-    let is_sent = false;
 
     let res = {
         "is_sent": false
@@ -98,9 +145,9 @@ let handle_client_connection = fn(conn, handler) {
         res["is_sent"] = true;
 
         let wire = parser.format_response(res_status, res_headers, data);
-        tcp_write(conn, wire);
+        let wr = tcp_write(conn, wire);
         tcp_close(conn);
-        return true;
+        return type(wr) != "ERROR";
     };
 
     res["json"] = fn(data) {

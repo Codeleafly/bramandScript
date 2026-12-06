@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +18,7 @@ type OpcodeStat struct {
 }
 
 type Profiler struct {
+	mu                sync.Mutex
 	StartTime         time.Time
 	EndTime           time.Time
 	TotalInstructions uint64
@@ -29,9 +31,14 @@ func NewProfiler() *Profiler {
 }
 
 func (p *Profiler) RecordOpcode(op code.Opcode, d time.Duration) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
 	p.OpcodeCounts[op]++
 	p.OpcodeDurations[op] += d
 	p.TotalInstructions++
+	p.mu.Unlock()
 }
 
 type ProfileReport struct {
@@ -41,10 +48,19 @@ type ProfileReport struct {
 }
 
 func (p *Profiler) GenerateReport() *ProfileReport {
+	if p == nil {
+		return &ProfileReport{}
+	}
+	p.mu.Lock()
 	totalDur := p.EndTime.Sub(p.StartTime)
+	counts := p.OpcodeCounts
+	durations := p.OpcodeDurations
+	totalInstructions := p.TotalInstructions
+	p.mu.Unlock()
+
 	if totalDur <= 0 {
 		var sumDur time.Duration
-		for _, d := range p.OpcodeDurations {
+		for _, d := range durations {
 			sumDur += d
 		}
 		totalDur = sumDur
@@ -53,9 +69,9 @@ func (p *Profiler) GenerateReport() *ProfileReport {
 	var stats []OpcodeStat
 	var totalMeasured time.Duration
 	for i := 0; i < 256; i++ {
-		count := p.OpcodeCounts[i]
+		count := counts[i]
 		if count > 0 {
-			dur := p.OpcodeDurations[i]
+			dur := durations[i]
 			totalMeasured += dur
 			op := code.Opcode(i)
 			name := fmt.Sprintf("0x%02X", i)
@@ -92,7 +108,7 @@ func (p *Profiler) GenerateReport() *ProfileReport {
 
 	return &ProfileReport{
 		TotalDuration:     totalDur,
-		TotalInstructions: p.TotalInstructions,
+		TotalInstructions: totalInstructions,
 		Stats:             stats,
 	}
 }

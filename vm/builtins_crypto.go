@@ -46,13 +46,18 @@ func init() {
 			if len(args) < 1 || len(args) > 2 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want 1 or 2", len(args))}
 			}
-			native := bramandObjectToNative(args[0])
+			native, err := bramandObjectToNativeSafe(args[0])
+			if err != nil {
+				return &object.Error{Message: fmt.Sprintf("json_stringify error: %s", err)}
+			}
 			var data []byte
-			var err error
 			if len(args) == 2 {
 				indentSpaces := 2
 				if intObj, ok := args[1].(*object.Integer); ok && intObj.Value >= 0 {
 					indentSpaces = int(intObj.Value)
+					if indentSpaces > 16 {
+						indentSpaces = 16
+					}
 				}
 				indent := strings.Repeat(" ", indentSpaces)
 				data, err = json.MarshalIndent(native, "", indent)
@@ -106,6 +111,11 @@ func init() {
 			if !ok {
 				return &object.Error{Message: fmt.Sprintf("first argument to `csv_stringify` must be ARRAY, got %s", args[0].Type())}
 			}
+			arr.Mu.RLock()
+			rows := make([]object.Object, len(arr.Elements))
+			copy(rows, arr.Elements)
+			arr.Mu.RUnlock()
+
 			var buf bytes.Buffer
 			w := csv.NewWriter(&buf)
 			if len(args) == 2 {
@@ -113,14 +123,21 @@ func init() {
 					w.Comma = rune(delimObj.Value[0])
 				}
 			}
-			for _, rowObj := range arr.Elements {
+			for _, rowObj := range rows {
 				rowArr, ok := rowObj.(*object.Array)
 				if !ok {
 					return &object.Error{Message: "csv rows must be arrays"}
 				}
-				var rec []string
-				for _, col := range rowArr.Elements {
-					if s, ok := col.(*object.String); ok {
+				rowArr.Mu.RLock()
+				cols := make([]object.Object, len(rowArr.Elements))
+				copy(cols, rowArr.Elements)
+				rowArr.Mu.RUnlock()
+
+				rec := make([]string, 0, len(cols))
+				for _, col := range cols {
+					if col == nil {
+						rec = append(rec, "")
+					} else if s, ok := col.(*object.String); ok {
 						rec = append(rec, s.Value)
 					} else {
 						rec = append(rec, col.Inspect())
@@ -131,6 +148,9 @@ func init() {
 				}
 			}
 			w.Flush()
+			if err := w.Error(); err != nil {
+				return &object.Error{Message: fmt.Sprintf("csv_stringify error: %s", err)}
+			}
 			return &object.String{Value: buf.String()}
 		},
 	})
@@ -179,9 +199,16 @@ func init() {
 			if len(args) != 1 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
 			}
-			data := []byte(args[0].Inspect())
+			var data []byte
 			if strObj, ok := args[0].(*object.String); ok {
 				data = []byte(strObj.Value)
+			} else if bytesObj, ok := args[0].(*object.Bytes); ok {
+				bytesObj.Mu.RLock()
+				data = make([]byte, len(bytesObj.Value))
+				copy(data, bytesObj.Value)
+				bytesObj.Mu.RUnlock()
+			} else {
+				data = []byte(args[0].Inspect())
 			}
 			return &object.String{Value: base64.URLEncoding.EncodeToString(data)}
 		},
@@ -208,15 +235,27 @@ func init() {
 		},
 	})
 
+	extractHashBytes := func(obj object.Object) []byte {
+		switch v := obj.(type) {
+		case *object.String:
+			return []byte(v.Value)
+		case *object.Bytes:
+			v.Mu.RLock()
+			cp := make([]byte, len(v.Value))
+			copy(cp, v.Value)
+			v.Mu.RUnlock()
+			return cp
+		default:
+			return []byte(obj.Inspect())
+		}
+	}
+
 	sha256Builtin := &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
 			if len(args) != 1 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
 			}
-			data := []byte(args[0].Inspect())
-			if strObj, ok := args[0].(*object.String); ok {
-				data = []byte(strObj.Value)
-			}
+			data := extractHashBytes(args[0])
 			h := sha256.Sum256(data)
 			return &object.String{Value: hex.EncodeToString(h[:])}
 		},
@@ -228,10 +267,7 @@ func init() {
 			if len(args) != 1 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
 			}
-			data := []byte(args[0].Inspect())
-			if strObj, ok := args[0].(*object.String); ok {
-				data = []byte(strObj.Value)
-			}
+			data := extractHashBytes(args[0])
 			h := sha512.Sum512(data)
 			return &object.String{Value: hex.EncodeToString(h[:])}
 		},
@@ -242,10 +278,7 @@ func init() {
 			if len(args) != 1 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=1", len(args))}
 			}
-			data := []byte(args[0].Inspect())
-			if strObj, ok := args[0].(*object.String); ok {
-				data = []byte(strObj.Value)
-			}
+			data := extractHashBytes(args[0])
 			h := md5.Sum(data)
 			return &object.String{Value: hex.EncodeToString(h[:])}
 		},
@@ -279,14 +312,8 @@ func init() {
 			if len(args) != 2 {
 				return &object.Error{Message: fmt.Sprintf("wrong number of arguments. got=%d, want=2", len(args))}
 			}
-			key := []byte(args[0].Inspect())
-			if strObj, ok := args[0].(*object.String); ok {
-				key = []byte(strObj.Value)
-			}
-			data := []byte(args[1].Inspect())
-			if strObj, ok := args[1].(*object.String); ok {
-				data = []byte(strObj.Value)
-			}
+			key := extractHashBytes(args[0])
+			data := extractHashBytes(args[1])
 			mac := hmac.New(sha256.New, key)
 			mac.Write(data)
 			return &object.String{Value: hex.EncodeToString(mac.Sum(nil))}
@@ -294,13 +321,19 @@ func init() {
 	}
 	RegisterBuiltinAliases(hmacBuiltin, "hmac_sha256", "crypto_hmac")
 
+	const maxRandomBytes = 16 << 20 // 16 MB cap
 	RegisterBuiltin("random_bytes", &object.Builtin{
 		Fn: func(args ...object.Object) object.Object {
 			count := 16
 			if len(args) > 0 {
-				if intObj, ok := args[0].(*object.Integer); ok && intObj.Value > 0 {
-					count = int(intObj.Value)
+				intObj, ok := args[0].(*object.Integer)
+				if !ok {
+					return &object.Error{Message: fmt.Sprintf("random_bytes count must be INTEGER, got %s", args[0].Type())}
 				}
+				if intObj.Value < 0 || intObj.Value > maxRandomBytes {
+					return &object.Error{Message: fmt.Sprintf("random_bytes count out of range (0..%d): %d", maxRandomBytes, intObj.Value)}
+				}
+				count = int(intObj.Value)
 			}
 			b := make([]byte, count)
 			_, err := crand.Read(b)
@@ -427,11 +460,16 @@ func init() {
 
 			var aad []byte
 			if len(args) >= 4 && args[3] != Null {
-				aad, _ = getBytesFromObj(args[3])
+				aad, err = getBytesFromObj(args[3])
+				if err != nil {
+					return &object.Error{Message: fmt.Sprintf("invalid additional_data: %v", err)}
+				}
 			}
 
 			ciphertext := gcm.Seal(nil, nonce, plainBytes, aad)
-			combined := append(nonce, ciphertext...)
+			combined := make([]byte, len(nonce)+len(ciphertext))
+			copy(combined, nonce)
+			copy(combined[len(nonce):], ciphertext)
 
 			pairs := make(map[object.HashKey]object.HashPair)
 			setPair := func(k string, v object.Object) {
@@ -493,7 +531,10 @@ func init() {
 
 			var aad []byte
 			if len(args) >= 4 && args[3] != Null {
-				aad, _ = getBytesFromObj(args[3])
+				aad, err = getBytesFromObj(args[3])
+				if err != nil {
+					return &object.Error{Message: fmt.Sprintf("invalid additional_data: %v", err)}
+				}
 			}
 
 			plaintext, err := gcm.Open(nil, nonce, actualCiphertext, aad)
@@ -609,7 +650,10 @@ func init() {
 			hBytes, _ := json.Marshal(header)
 			hB64 := base64.RawURLEncoding.EncodeToString(hBytes)
 
-			nativePayload := bramandObjectToNative(args[0])
+			nativePayload, err := bramandObjectToNativeSafe(args[0])
+			if err != nil {
+				return &object.Error{Message: fmt.Sprintf("jwt payload error: %v", err)}
+			}
 			pBytes, err := json.Marshal(nativePayload)
 			if err != nil {
 				return &object.Error{Message: fmt.Sprintf("jwt payload marshal error: %v", err)}

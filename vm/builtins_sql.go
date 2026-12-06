@@ -49,11 +49,12 @@ type SQLOrderItem struct {
 }
 
 type SQLExpr struct {
-	Op       string // =, !=, <, <=, >, >=, LIKE, IN, IS_NULL, IS_NOT_NULL, AND, OR
-	Left     string
-	Right    string
-	InList   []string
-	Children []*SQLExpr
+	Op            string // =, !=, <, <=, >, >=, LIKE, IN, IS_NULL, IS_NOT_NULL, AND, OR
+	Left          string
+	Right         string
+	RightIsQuoted bool
+	InList        []string
+	Children      []*SQLExpr
 }
 
 // ParseSQL parses a SQL string into an SQLQueryPlan.
@@ -175,7 +176,7 @@ func ParseSQL(query string) (*SQLQueryPlan, error) {
 			var whereTokens []string
 			for idx < len(tokens) {
 				tu := strings.ToUpper(tokens[idx])
-				if tu == "GROUP" || tu == "HAVING" || tu == "ORDER" || tu == "LIMIT" {
+				if tu == "GROUP" || tu == "HAVING" || tu == "ORDER" || tu == "LIMIT" || tu == "OFFSET" {
 					break
 				}
 				whereTokens = append(whereTokens, tokens[idx])
@@ -194,7 +195,7 @@ func ParseSQL(query string) (*SQLQueryPlan, error) {
 			}
 			for idx < len(tokens) {
 				tu := strings.ToUpper(tokens[idx])
-				if tu == "HAVING" || tu == "ORDER" || tu == "LIMIT" {
+				if tu == "HAVING" || tu == "ORDER" || tu == "LIMIT" || tu == "OFFSET" {
 					break
 				}
 				col := strings.Trim(tokens[idx], ",")
@@ -209,7 +210,7 @@ func ParseSQL(query string) (*SQLQueryPlan, error) {
 			var havingTokens []string
 			for idx < len(tokens) {
 				tu := strings.ToUpper(tokens[idx])
-				if tu == "ORDER" || tu == "LIMIT" {
+				if tu == "ORDER" || tu == "LIMIT" || tu == "OFFSET" {
 					break
 				}
 				havingTokens = append(havingTokens, tokens[idx])
@@ -228,7 +229,7 @@ func ParseSQL(query string) (*SQLQueryPlan, error) {
 			}
 			for idx < len(tokens) {
 				tu := strings.ToUpper(tokens[idx])
-				if tu == "LIMIT" {
+				if tu == "LIMIT" || tu == "OFFSET" {
 					break
 				}
 				col := strings.Trim(tokens[idx], ",")
@@ -250,23 +251,39 @@ func ParseSQL(query string) (*SQLQueryPlan, error) {
 
 		case "LIMIT":
 			idx++
-			if idx < len(tokens) {
-				n, err := strconv.Atoi(tokens[idx])
-				if err == nil {
-					plan.Limit = n
-				}
-				idx++
+			if idx >= len(tokens) {
+				return nil, fmt.Errorf("missing value after LIMIT")
 			}
+			n, err := strconv.Atoi(tokens[idx])
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("LIMIT must be a non-negative integer, got %q", tokens[idx])
+			}
+			plan.Limit = n
+			idx++
 			if idx < len(tokens) && strings.ToUpper(tokens[idx]) == "OFFSET" {
 				idx++
-				if idx < len(tokens) {
-					off, err := strconv.Atoi(tokens[idx])
-					if err == nil {
-						plan.Offset = off
-					}
-					idx++
+				if idx >= len(tokens) {
+					return nil, fmt.Errorf("missing value after OFFSET")
 				}
+				off, err := strconv.Atoi(tokens[idx])
+				if err != nil || off < 0 {
+					return nil, fmt.Errorf("OFFSET must be a non-negative integer, got %q", tokens[idx])
+				}
+				plan.Offset = off
+				idx++
 			}
+
+		case "OFFSET":
+			idx++
+			if idx >= len(tokens) {
+				return nil, fmt.Errorf("missing value after OFFSET")
+			}
+			off, err := strconv.Atoi(tokens[idx])
+			if err != nil || off < 0 {
+				return nil, fmt.Errorf("OFFSET must be a non-negative integer, got %q", tokens[idx])
+			}
+			plan.Offset = off
+			idx++
 
 		default:
 			idx++
@@ -411,7 +428,7 @@ func parseSelectClause(tokens []string, plan *SQLQueryPlan) error {
 
 func isTableAlias(tok string) bool {
 	u := strings.ToUpper(tok)
-	if u == "WHERE" || u == "INNER" || u == "LEFT" || u == "JOIN" || u == "GROUP" || u == "ORDER" || u == "LIMIT" || u == "ON" {
+	if u == "WHERE" || u == "INNER" || u == "LEFT" || u == "JOIN" || u == "GROUP" || u == "HAVING" || u == "ORDER" || u == "LIMIT" || u == "OFFSET" || u == "ON" {
 		return false
 	}
 	return true
@@ -503,18 +520,23 @@ func parseSQLExpr(tokens []string) (*SQLExpr, error) {
 		}
 
 		return &SQLExpr{
-			Op:    op,
-			Left:  left,
-			Right: unquoteSQLString(right),
+			Op:            op,
+			Left:          left,
+			Right:         unquoteSQLString(right),
+			RightIsQuoted: isQuotedSQLString(right),
 		}, nil
 	}
 
 	return nil, fmt.Errorf("unsupported condition: %v", tokens)
 }
 
+func isQuotedSQLString(s string) bool {
+	return len(s) >= 2 && ((strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'")) ||
+		(strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")))
+}
+
 func unquoteSQLString(s string) string {
-	if (strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'")) ||
-		(strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")) {
+	if isQuotedSQLString(s) {
 		return s[1 : len(s)-1]
 	}
 	return s
@@ -588,7 +610,11 @@ func ExecuteSQL(plan *SQLQueryPlan, tables map[string][]map[string]interface{}) 
 					rightVal = rightItem[parts[len(parts)-1]]
 				}
 
-				if compareSQLValues(leftVal, rightVal) == 0 {
+				joinOp := join.Comparison
+				if joinOp == "" {
+					joinOp = "="
+				}
+				if leftVal != nil && rightVal != nil && evalSQLComparison(leftVal, joinOp, rightVal) {
 					matched = true
 					merged := make(map[string]interface{})
 					for k, v := range leftRow {
@@ -732,6 +758,9 @@ func ExecuteSQL(plan *SQLQueryPlan, tables map[string][]map[string]interface{}) 
 
 	// 6. OFFSET & LIMIT
 	start := plan.Offset
+	if start < 0 {
+		start = 0
+	}
 	if start > len(finalRows) {
 		start = len(finalRows)
 	}
@@ -746,21 +775,48 @@ func ExecuteSQL(plan *SQLQueryPlan, tables map[string][]map[string]interface{}) 
 	return finalRows[start:end], nil
 }
 
-func getRowValue(row map[string]interface{}, colName string) interface{} {
+func lookupRowColumn(row map[string]interface{}, colName string) (interface{}, bool) {
 	if val, ok := row[colName]; ok {
-		return val
+		return val, true
 	}
 	parts := strings.Split(colName, ".")
 	lastPart := parts[len(parts)-1]
 	if val, ok := row[lastPart]; ok {
-		return val
+		return val, true
 	}
 	for k, v := range row {
 		if strings.EqualFold(k, colName) || strings.EqualFold(k, lastPart) {
-			return v
+			return v, true
 		}
 	}
-	return nil
+	return nil, false
+}
+
+func getRowValue(row map[string]interface{}, colName string) interface{} {
+	v, _ := lookupRowColumn(row, colName)
+	return v
+}
+
+func evalSQLComparison(leftVal interface{}, op string, rightVal interface{}) bool {
+	if leftVal == nil || rightVal == nil {
+		return false
+	}
+	cmp := compareSQLValues(leftVal, rightVal)
+	switch op {
+	case "=", "==":
+		return cmp == 0
+	case "!=", "<>":
+		return cmp != 0
+	case "<":
+		return cmp < 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case ">=":
+		return cmp >= 0
+	}
+	return false
 }
 
 func evalSQLExpr(expr *SQLExpr, row map[string]interface{}) bool {
@@ -770,8 +826,14 @@ func evalSQLExpr(expr *SQLExpr, row map[string]interface{}) bool {
 
 	switch expr.Op {
 	case "AND":
+		if len(expr.Children) < 2 {
+			return false
+		}
 		return evalSQLExpr(expr.Children[0], row) && evalSQLExpr(expr.Children[1], row)
 	case "OR":
+		if len(expr.Children) < 2 {
+			return false
+		}
 		return evalSQLExpr(expr.Children[0], row) || evalSQLExpr(expr.Children[1], row)
 	case "IS_NULL":
 		val := getRowValue(row, expr.Left)
@@ -780,11 +842,19 @@ func evalSQLExpr(expr *SQLExpr, row map[string]interface{}) bool {
 		val := getRowValue(row, expr.Left)
 		return val != nil
 	case "LIKE":
-		val := fmt.Sprintf("%v", getRowValue(row, expr.Left))
+		rawVal := getRowValue(row, expr.Left)
+		if rawVal == nil {
+			return false
+		}
+		val := fmt.Sprintf("%v", rawVal)
 		pat := expr.Right
 		return matchSQLLike(val, pat)
 	case "IN":
-		val := fmt.Sprintf("%v", getRowValue(row, expr.Left))
+		rawVal := getRowValue(row, expr.Left)
+		if rawVal == nil {
+			return false
+		}
+		val := fmt.Sprintf("%v", rawVal)
 		for _, item := range expr.InList {
 			if val == item {
 				return true
@@ -794,28 +864,15 @@ func evalSQLExpr(expr *SQLExpr, row map[string]interface{}) bool {
 	default:
 		leftVal := getRowValue(row, expr.Left)
 		var rightVal interface{} = expr.Right
-		// If right matches another column name in row, treat as column comparison
-		if colVal, exists := row[expr.Right]; exists {
-			rightVal = colVal
+		if !expr.RightIsQuoted {
+			if strings.EqualFold(expr.Right, "NULL") {
+				rightVal = nil
+			} else if colVal, exists := lookupRowColumn(row, expr.Right); exists {
+				rightVal = colVal
+			}
 		}
-
-		cmp := compareSQLValues(leftVal, rightVal)
-		switch expr.Op {
-		case "=", "==":
-			return cmp == 0
-		case "!=", "<>":
-			return cmp != 0
-		case "<":
-			return cmp < 0
-		case "<=":
-			return cmp <= 0
-		case ">":
-			return cmp > 0
-		case ">=":
-			return cmp >= 0
-		}
+		return evalSQLComparison(leftVal, expr.Op, rightVal)
 	}
-	return false
 }
 
 func matchSQLLike(str, pattern string) bool {
@@ -852,13 +909,24 @@ func compareSQLValues(v1, v2 interface{}) int {
 	n1, ok1 := toFloat64(v1)
 	n2, ok2 := toFloat64(v2)
 	if ok1 && ok2 {
-		if n1 < n2 {
-			return -1
+		nan1 := math.IsNaN(n1)
+		nan2 := math.IsNaN(n2)
+		if !nan1 && !nan2 {
+			if n1 < n2 {
+				return -1
+			}
+			if n1 > n2 {
+				return 1
+			}
+			return 0
 		}
-		if n1 > n2 {
+		if nan1 && nan2 {
+			return 0
+		}
+		if nan1 {
 			return 1
 		}
-		return 0
+		return -1
 	}
 
 	s1 := fmt.Sprintf("%v", v1)
@@ -969,8 +1037,40 @@ func ConvertBramandTables(tablesObj object.Object) (map[string][]map[string]inte
 		return nil, fmt.Errorf("tables must be a Hash of table names to arrays of records")
 	}
 
-	result := make(map[string][]map[string]interface{})
+	tablesHash.Mu.RLock()
+	tablePairs := make([]object.HashPair, 0, len(tablesHash.Pairs))
 	for _, pair := range tablesHash.Pairs {
+		tablePairs = append(tablePairs, pair)
+	}
+	tablesHash.Mu.RUnlock()
+
+	convertRowsArray := func(arr *object.Array) []map[string]interface{} {
+		arr.Mu.RLock()
+		elems := make([]object.Object, len(arr.Elements))
+		copy(elems, arr.Elements)
+		arr.Mu.RUnlock()
+
+		var rows []map[string]interface{}
+		for _, el := range elems {
+			if rowHash, ok := el.(*object.Hash); ok {
+				row := make(map[string]interface{})
+				rowHash.Mu.RLock()
+				for _, rp := range rowHash.Pairs {
+					k := rp.Key.Inspect()
+					if s, ok := rp.Key.(*object.String); ok {
+						k = s.Value
+					}
+					row[k] = unwrapBramandObject(rp.Value)
+				}
+				rowHash.Mu.RUnlock()
+				rows = append(rows, row)
+			}
+		}
+		return rows
+	}
+
+	result := make(map[string][]map[string]interface{})
+	for _, pair := range tablePairs {
 		tableName := pair.Key.Inspect()
 		if sObj, ok := pair.Key.(*object.String); ok {
 			tableName = sObj.Value
@@ -979,37 +1079,16 @@ func ConvertBramandTables(tablesObj object.Object) (map[string][]map[string]inte
 		var rowList []map[string]interface{}
 		switch val := pair.Value.(type) {
 		case *object.Array:
-			for _, el := range val.Elements {
-				if rowHash, ok := el.(*object.Hash); ok {
-					row := make(map[string]interface{})
-					for _, rp := range rowHash.Pairs {
-						k := rp.Key.Inspect()
-						if s, ok := rp.Key.(*object.String); ok {
-							k = s.Value
-						}
-						row[k] = unwrapBramandObject(rp.Value)
-					}
-					rowList = append(rowList, row)
-				}
-			}
+			rowList = convertRowsArray(val)
 		case *object.Hash:
 			// Could be a DataFrame with "rows"
 			rowsKey := (&object.String{Value: "rows"}).HashKey()
-			if rPair, exists := val.Pairs[rowsKey]; exists {
+			val.Mu.RLock()
+			rPair, exists := val.Pairs[rowsKey]
+			val.Mu.RUnlock()
+			if exists {
 				if rArr, ok := rPair.Value.(*object.Array); ok {
-					for _, el := range rArr.Elements {
-						if rowHash, ok := el.(*object.Hash); ok {
-							row := make(map[string]interface{})
-							for _, rp := range rowHash.Pairs {
-								k := rp.Key.Inspect()
-								if s, ok := rp.Key.(*object.String); ok {
-									k = s.Value
-								}
-								row[k] = unwrapBramandObject(rp.Value)
-							}
-							rowList = append(rowList, row)
-						}
-					}
+					rowList = convertRowsArray(rArr)
 				}
 			}
 		}

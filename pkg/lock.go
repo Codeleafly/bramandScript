@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -42,8 +41,11 @@ func getInProcessLock(key string) *procLock {
 
 // FileLock represents an inter-process and inter-thread file lock.
 type FileLock struct {
+	mu       sync.Mutex
+	released bool
 	path     string
 	file     *os.File
+	fileInfo os.FileInfo
 	lockKey  string
 	procLock *procLock
 }
@@ -85,15 +87,7 @@ func AcquireFileLock(lockPath string, timeout ...time.Duration) (*FileLock, erro
 		// Attempt atomic file creation (O_CREATE | O_EXCL)
 		f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err == nil {
-			// Successfully created and locked
-			_, _ = fmt.Fprintf(f, "%d\n%d\n", os.Getpid(), time.Now().Unix())
-			_ = f.Sync()
-			return &FileLock{
-				path:     cleanPath,
-				file:     f,
-				lockKey:  cleanPath,
-				procLock: pl,
-			}, nil
+			return initAcquiredFileLock(cleanPath, f, pl), nil
 		}
 
 		if !os.IsExist(err) {
@@ -104,10 +98,11 @@ func AcquireFileLock(lockPath string, timeout ...time.Duration) (*FileLock, erro
 			return nil, fmt.Errorf("failed to open lock file '%s': %w", cleanPath, err)
 		}
 
-		// File exists - check for stale lock
+		// File exists - attempt atomic stale-lock recovery without TOCTOU race
 		if isLockStale(cleanPath) {
-			_ = os.Remove(cleanPath)
-			continue
+			if recoveredLock, acquired := tryRecoverStaleLock(cleanPath, pl); acquired {
+				return recoveredLock, nil
+			}
 		}
 
 		if time.Now().After(deadline) {
@@ -118,10 +113,57 @@ func AcquireFileLock(lockPath string, timeout ...time.Duration) (*FileLock, erro
 			return nil, fmt.Errorf("timeout (%v) waiting for file lock '%s'", to, cleanPath)
 		}
 
-		// Jittered backoff between 15ms and 35ms
-		sleepMs := 15 + rng.Intn(20)
+		// Jittered backoff between 10ms and 30ms
+		sleepMs := 10 + rng.Intn(20)
 		time.Sleep(time.Duration(sleepMs) * time.Millisecond)
 	}
+}
+
+func initAcquiredFileLock(cleanPath string, f *os.File, pl *procLock) *FileLock {
+	_, _ = fmt.Fprintf(f, "%d\n%d\n", os.Getpid(), time.Now().Unix())
+	_ = f.Sync()
+	fi, _ := f.Stat()
+	return &FileLock{
+		path:     cleanPath,
+		file:     f,
+		fileInfo: fi,
+		lockKey:  cleanPath,
+		procLock: pl,
+	}
+}
+
+// tryRecoverStaleLock coordinates stale lock cleanup via an exclusive recovery marker file
+// (.recover) so competing workers cannot unlink a newly created active lock after a race.
+func tryRecoverStaleLock(cleanPath string, pl *procLock) (*FileLock, bool) {
+	recoverPath := cleanPath + ".recover"
+	recFile, err := os.OpenFile(recoverPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		if os.IsExist(err) {
+			if fi, statErr := os.Stat(recoverPath); statErr == nil && time.Since(fi.ModTime()) > StaleLockThreshold {
+				_ = os.Remove(recoverPath)
+			}
+		}
+		return nil, false
+	}
+	defer func() {
+		_ = recFile.Close()
+		_ = os.Remove(recoverPath)
+	}()
+
+	// Re-verify staleness inside the exclusive recovery guard before removing
+	if !isLockStale(cleanPath) {
+		return nil, false
+	}
+
+	if err := os.Remove(cleanPath); err != nil && !os.IsNotExist(err) {
+		return nil, false
+	}
+
+	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, false
+	}
+	return initAcquiredFileLock(cleanPath, f, pl), true
 }
 
 // Release releases the lock file and in-process mutex.
@@ -129,25 +171,47 @@ func (l *FileLock) Release() error {
 	if l == nil {
 		return nil
 	}
+
+	l.mu.Lock()
+	if l.released {
+		l.mu.Unlock()
+		return nil
+	}
+	l.released = true
+	file := l.file
+	fileInfo := l.fileInfo
+	lockPath := l.path
+	pl := l.procLock
+	l.file = nil
+	l.mu.Unlock()
+
 	defer func() {
-		if l.procLock != nil {
+		if pl != nil {
 			select {
-			case <-l.procLock.ch:
+			case <-pl.ch:
 			default:
 			}
 		}
 	}()
 
 	var firstErr error
-	if l.file != nil {
-		if err := l.file.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	sameFile := true
+	if lockPath != "" && fileInfo != nil {
+		if pathStat, err := os.Stat(lockPath); err == nil {
+			sameFile = os.SameFile(fileInfo, pathStat)
+		} else {
+			sameFile = false
 		}
-		l.file = nil
 	}
 
-	if l.path != "" {
-		if err := os.Remove(l.path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+	if file != nil {
+		if err := file.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if lockPath != "" && sameFile {
+		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -182,7 +246,7 @@ func LockPackage(target, baseDir string, timeout ...time.Duration) (*FileLock, e
 }
 
 func sanitizeLockName(name string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "@", "_", " ", "_")
+	r := strings.NewReplacer("..", "_", "/", "_", "\\", "_", ":", "_", "@", "_", " ", "_")
 	return r.Replace(name)
 }
 
@@ -201,29 +265,29 @@ func isLockStale(path string) bool {
 	// Read lock file content to inspect PID
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return false
+		}
 		return age > StaleLockThreshold
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return age > StaleLockThreshold
+	}
+
+	lines := strings.Split(trimmed, "\n")
 	if len(lines) > 0 && lines[0] != "" {
-		pid, err := strconv.Atoi(lines[0])
+		pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
 		if err == nil && pid > 0 {
 			// Check if process is still alive
 			if !isProcessAlive(pid) {
 				return true
 			}
+			// Process is alive; do not treat as stale
+			return false
 		}
 	}
 
 	return age > StaleLockThreshold
-}
-
-func isProcessAlive(pid int) bool {
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// On Unix/POSIX, signal 0 checks for process existence without sending a signal
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil
 }

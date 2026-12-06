@@ -26,6 +26,7 @@ type SymbolTable struct {
 
 	store          map[string]Symbol
 	numDefinitions int
+	numLocals      int
 
 	FreeSymbols []Symbol
 }
@@ -129,6 +130,33 @@ func (s *SymbolTable) Define(name string, isConst bool) Symbol {
 	symbol := Symbol{Name: name, Scope: scope, Index: index, IsConst: isConst, File: s.CurrentFile}
 	s.store[name] = symbol
 	return symbol
+}
+
+func (s *SymbolTable) DefineLocal(name string, isConst bool) Symbol {
+	fnScope := s.enclosingFunctionScope()
+	var index int
+	if fnScope == nil || fnScope.Outer == nil {
+		topScope := fnScope
+		if topScope == nil {
+			topScope = s
+		}
+		for topScope.Outer != nil {
+			topScope = topScope.Outer
+		}
+		index = topScope.numLocals
+		topScope.numLocals++
+	} else {
+		index = fnScope.numDefinitions
+		fnScope.numDefinitions++
+	}
+
+	symbol := Symbol{Name: name, Scope: LocalScope, Index: index, IsConst: isConst, File: s.CurrentFile}
+	s.store[name] = symbol
+	return symbol
+}
+
+func (s *SymbolTable) NumLocals() int {
+	return s.numLocals
 }
 
 func (s *SymbolTable) DefineGlobal(name string, isConst bool) Symbol {

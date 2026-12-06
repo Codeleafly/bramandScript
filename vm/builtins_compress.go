@@ -7,9 +7,35 @@ import (
 	"compress/zlib"
 	"fmt"
 	"io"
+	"path"
+	"strings"
 
 	"bramandscript/object"
 )
+
+const (
+	maxDecompressBytes = 64 << 20 // 64 MB cap against decompression bombs
+	maxTarEntries      = 10000
+)
+
+func isSafeTarEntryPath(name string) bool {
+	if name == "" {
+		return false
+	}
+	norm := strings.ReplaceAll(name, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return false
+	}
+	// Windows drive letter check (e.g. C:...)
+	if len(norm) >= 2 && norm[1] == ':' {
+		return false
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return false
+	}
+	return true
+}
 
 func getBytesFromObj(obj object.Object) ([]byte, error) {
 	switch v := obj.(type) {
@@ -63,9 +89,12 @@ func init() {
 				return &object.Error{Message: fmt.Sprintf("gzip read error: %v", err)}
 			}
 			defer r.Close()
-			decomp, err := io.ReadAll(r)
+			decomp, err := io.ReadAll(io.LimitReader(r, maxDecompressBytes+1))
 			if err != nil {
 				return &object.Error{Message: fmt.Sprintf("gzip decompress error: %v", err)}
+			}
+			if len(decomp) > maxDecompressBytes {
+				return &object.Error{Message: "gzip_decompress output exceeds 64MB limit"}
 			}
 			return object.NewBytes(decomp)
 		},
@@ -107,9 +136,12 @@ func init() {
 				return &object.Error{Message: fmt.Sprintf("zlib read error: %v", err)}
 			}
 			defer r.Close()
-			decomp, err := io.ReadAll(r)
+			decomp, err := io.ReadAll(io.LimitReader(r, maxDecompressBytes+1))
 			if err != nil {
 				return &object.Error{Message: fmt.Sprintf("zlib decompress error: %v", err)}
+			}
+			if len(decomp) > maxDecompressBytes {
+				return &object.Error{Message: "zlib_decompress output exceeds 64MB limit"}
 			}
 			return object.NewBytes(decomp)
 		},
@@ -126,8 +158,12 @@ func init() {
 			switch v := args[0].(type) {
 			case *object.Hash:
 				v.Mu.RLock()
-				defer v.Mu.RUnlock()
+				snapshot := make([]object.HashPair, 0, len(v.Pairs))
 				for _, pair := range v.Pairs {
+					snapshot = append(snapshot, pair)
+				}
+				v.Mu.RUnlock()
+				for _, pair := range snapshot {
 					fileName := pair.Key.Inspect()
 					fileData, err := getBytesFromObj(pair.Value)
 					if err != nil {
@@ -147,8 +183,10 @@ func init() {
 				}
 			case *object.Array:
 				v.Mu.RLock()
-				defer v.Mu.RUnlock()
-				for _, el := range v.Elements {
+				elems := make([]object.Object, len(v.Elements))
+				copy(elems, v.Elements)
+				v.Mu.RUnlock()
+				for _, el := range elems {
 					entry, ok := el.(*object.Hash)
 					if !ok {
 						continue
@@ -202,6 +240,8 @@ func init() {
 			}
 			tr := tar.NewReader(bytes.NewReader(data))
 			pairs := make(map[object.HashKey]object.HashPair)
+			var totalRead int64
+			entries := 0
 
 			for {
 				hdr, err := tr.Next()
@@ -211,9 +251,30 @@ func init() {
 				if err != nil {
 					return &object.Error{Message: fmt.Sprintf("tar read entry error: %v", err)}
 				}
-				content, err := io.ReadAll(tr)
+				entries++
+				if entries > maxTarEntries {
+					return &object.Error{Message: "tar_unpack exceeds maximum entry count"}
+				}
+				if !isSafeTarEntryPath(hdr.Name) {
+					return &object.Error{Message: fmt.Sprintf("tar_unpack security error: unsafe entry path %q", hdr.Name)}
+				}
+				if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+					return &object.Error{Message: fmt.Sprintf("tar_unpack security error: symlink/hardlink entry %q rejected", hdr.Name)}
+				}
+				if hdr.Typeflag == tar.TypeDir {
+					continue
+				}
+				remaining := int64(maxDecompressBytes) - totalRead
+				if remaining < 0 {
+					return &object.Error{Message: "tar_unpack output exceeds 64MB limit"}
+				}
+				content, err := io.ReadAll(io.LimitReader(tr, remaining+1))
 				if err != nil {
 					return &object.Error{Message: fmt.Sprintf("tar read content error for %s: %v", hdr.Name, err)}
+				}
+				totalRead += int64(len(content))
+				if totalRead > maxDecompressBytes {
+					return &object.Error{Message: "tar_unpack output exceeds 64MB limit"}
 				}
 				key := &object.String{Value: hdr.Name}
 				val := object.NewBytes(content)

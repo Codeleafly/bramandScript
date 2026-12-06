@@ -3,7 +3,13 @@
 
 import "std/ws/frame" as frame;
 
+let MAX_MSG_BYTES = 16777216;
+let MAX_PENDING_MESSAGES = 1024;
+
 let WebSocket = fn(raw_conn, is_server = false) {
+    let mu = mutex();
+    let write_mu = mutex();
+
     let listeners = {
         "message": [],
         "close": [],
@@ -11,6 +17,7 @@ let WebSocket = fn(raw_conn, is_server = false) {
         "pong": [],
         "error": []
     };
+    let pending_messages = [];
 
     let self = {
         "conn": raw_conn,
@@ -19,35 +26,69 @@ let WebSocket = fn(raw_conn, is_server = false) {
         "buffer": bytes(0)
     };
 
+    let check_closed = fn() {
+        mu.lock();
+        let closed = self["is_closed"];
+        mu.unlock();
+        return closed;
+    };
+
     self["on"] = fn(event, callback) {
+        let to_flush = null;
+        mu.lock();
         if (listeners[event] != null) {
             push(listeners[event], callback);
+            if (event == "message" && len(pending_messages) > 0) {
+                to_flush = pending_messages;
+                pending_messages = [];
+            }
+        }
+        mu.unlock();
+
+        if (to_flush != null && callback != null) {
+            let i = 0;
+            while (i < len(to_flush)) {
+                callback(to_flush[i]);
+                i = i + 1;
+            }
         }
         return self;
     };
 
     self["emit"] = fn(event, arg1 = null, arg2 = null) {
-        let list = listeners[event];
-        if (list != null) {
-            let i = 0;
-            while (i < len(list)) {
-                let cb = list[i];
-                if (cb != null) {
-                    if (arg2 != null) {
-                        cb(arg1, arg2);
-                    } else if (arg1 != null) {
-                        cb(arg1);
-                    } else {
-                        cb();
-                    }
-                }
-                i = i + 1;
+        mu.lock();
+        let raw_list = listeners[event];
+        if (event == "message" && (raw_list == null || len(raw_list) == 0)) {
+            if (len(pending_messages) < MAX_PENDING_MESSAGES) {
+                push(pending_messages, arg1);
             }
+            mu.unlock();
+            return;
+        }
+        let list = [];
+        if (raw_list != null) {
+            list = [] + raw_list;
+        }
+        mu.unlock();
+
+        let i = 0;
+        while (i < len(list)) {
+            let cb = list[i];
+            if (cb != null) {
+                if (arg2 != null) {
+                    cb(arg1, arg2);
+                } else if (arg1 != null) {
+                    cb(arg1);
+                } else {
+                    cb();
+                }
+            }
+            i = i + 1;
         }
     };
 
     self["send"] = fn(data) {
-        if (self["is_closed"]) {
+        if (check_closed()) {
             return false;
         }
         let should_mask = !self["is_server"];
@@ -56,48 +97,62 @@ let WebSocket = fn(raw_conn, is_server = false) {
             opcode = frame.OP_BIN;
         }
         let encoded = frame.encode_frame(data, opcode, should_mask);
+        write_mu.lock();
         let res = tcp_write(self["conn"], encoded);
+        write_mu.unlock();
         return res != null && type(res) != "ERROR";
     };
 
     self["send_binary"] = fn(data) {
-        if (self["is_closed"]) {
+        if (check_closed()) {
             return false;
         }
         let should_mask = !self["is_server"];
         let encoded = frame.encode_frame(data, frame.OP_BIN, should_mask);
+        write_mu.lock();
         let res = tcp_write(self["conn"], encoded);
+        write_mu.unlock();
         return res != null && type(res) != "ERROR";
     };
 
     self["ping"] = fn(payload = "") {
-        if (self["is_closed"]) {
+        if (check_closed()) {
             return false;
         }
         let should_mask = !self["is_server"];
         let encoded = frame.encode_ping_frame(payload, should_mask);
+        write_mu.lock();
         let res = tcp_write(self["conn"], encoded);
+        write_mu.unlock();
         return res != null && type(res) != "ERROR";
     };
 
     self["pong"] = fn(payload = "") {
-        if (self["is_closed"]) {
+        if (check_closed()) {
             return false;
         }
         let should_mask = !self["is_server"];
         let encoded = frame.encode_pong_frame(payload, should_mask);
+        write_mu.lock();
         let res = tcp_write(self["conn"], encoded);
+        write_mu.unlock();
         return res != null && type(res) != "ERROR";
     };
 
     self["close"] = fn(code = 1000, reason = "") {
+        mu.lock();
         if (self["is_closed"]) {
+            mu.unlock();
             return true;
         }
         self["is_closed"] = true;
+        mu.unlock();
+
         let should_mask = !self["is_server"];
         let encoded = frame.encode_close_frame(code, reason, should_mask);
+        write_mu.lock();
         tcp_write(self["conn"], encoded);
+        write_mu.unlock();
         tcp_close(self["conn"]);
         self["emit"]("close", code, reason);
         return true;
@@ -113,13 +168,23 @@ let WebSocket = fn(raw_conn, is_server = false) {
 
     self["start_reader"] = fn() {
         spawn fn() {
-            while (!self["is_closed"]) {
+            let frag_active = false;
+            let frag_opcode = 0;
+            let frag_buf = bytes(0);
+
+            while (!check_closed()) {
+                mu.lock();
+                let cur_buf = self["buffer"];
+                mu.unlock();
+
                 // If sufficient bytes exist in buffer, try decoding frame
-                if (len(self["buffer"]) >= 2) {
-                    let dec = frame.decode_frame(self["buffer"]);
+                if (len(cur_buf) >= 2) {
+                    let dec = frame.decode_frame(cur_buf);
                     if (dec["valid"]) {
                         let consumed = dec["raw_len"];
-                        self["buffer"] = self["buffer"].slice(consumed);
+                        mu.lock();
+                        self["buffer"] = slice(self["buffer"], consumed, len(self["buffer"]));
+                        mu.unlock();
 
                         if (dec["is_ping"]) {
                             self["emit"]("ping", dec["payload"]);
@@ -128,33 +193,94 @@ let WebSocket = fn(raw_conn, is_server = false) {
                             self["emit"]("pong", dec["payload"]);
                         } else if (dec["is_close"]) {
                             let parsed_close = frame.parse_close_payload(dec["payload"]);
-                            if (!self["is_closed"]) {
+                            mu.lock();
+                            let already_closed = self["is_closed"];
+                            if (!already_closed) {
                                 self["is_closed"] = true;
+                            }
+                            mu.unlock();
+                            if (!already_closed) {
                                 let should_mask = !self["is_server"];
                                 let reply_close = frame.encode_close_frame(parsed_close["code"], parsed_close["reason"], should_mask);
+                                write_mu.lock();
                                 tcp_write(self["conn"], reply_close);
+                                write_mu.unlock();
                                 tcp_close(self["conn"]);
                                 self["emit"]("close", parsed_close["code"], parsed_close["reason"]);
                             }
                             break;
                         } else if (dec["is_text"] || dec["is_binary"]) {
-                            self["emit"]("message", dec["payload"]);
+                            if (frag_active) {
+                                self["emit"]("error", "ProtocolError: unexpected data frame while fragmented message in progress");
+                                self["close"](1002, "Protocol error");
+                                break;
+                            }
+                            if (dec["fin"]) {
+                                if (dec["is_binary"]) {
+                                    self["emit"]("message", dec["payload_bytes"]);
+                                } else {
+                                    self["emit"]("message", dec["payload"]);
+                                }
+                            } else {
+                                frag_active = true;
+                                frag_opcode = dec["opcode"];
+                                frag_buf = dec["payload_bytes"];
+                            }
+                        } else if (dec["is_continuation"]) {
+                            if (!frag_active) {
+                                self["emit"]("error", "ProtocolError: unexpected continuation frame");
+                                self["close"](1002, "Protocol error");
+                                break;
+                            }
+                            if (len(frag_buf) + len(dec["payload_bytes"]) > MAX_MSG_BYTES) {
+                                self["emit"]("error", "MessageTooBig");
+                                self["close"](1009, "Message too big");
+                                break;
+                            }
+                            frag_buf = frag_buf + dec["payload_bytes"];
+                            if (dec["fin"]) {
+                                let msg_op = frag_opcode;
+                                let full_bytes = frag_buf;
+                                frag_active = false;
+                                frag_opcode = 0;
+                                frag_buf = bytes(0);
+                                if (msg_op == frame.OP_BIN) {
+                                    self["emit"]("message", full_bytes);
+                                } else {
+                                    self["emit"]("message", full_bytes.to_string());
+                                }
+                            }
                         }
                         continue;
+                    } else if (dec["fatal"] == true) {
+                        let close_code = 1002;
+                        if (dec["error"] == "PayloadTooLarge") {
+                            close_code = 1009;
+                        }
+                        self["emit"]("error", dec["error"]);
+                        self["close"](close_code, dec["error"]);
+                        break;
                     }
                 }
 
                 // Incomplete frame, read more bytes from TCP connection
                 let chunk = tcp_read(self["conn"], 4096);
                 if (chunk == null || type(chunk) == "ERROR" || len(chunk) == 0) {
-                    if (!self["is_closed"]) {
+                    mu.lock();
+                    let already_closed = self["is_closed"];
+                    if (!already_closed) {
                         self["is_closed"] = true;
+                    }
+                    mu.unlock();
+                    if (!already_closed) {
                         tcp_close(self["conn"]);
                         self["emit"]("close", 1006, "Abnormal closure");
                     }
                     break;
                 }
+                mu.lock();
                 self["buffer"] = self["buffer"] + chunk;
+                mu.unlock();
             }
         }();
         return self;

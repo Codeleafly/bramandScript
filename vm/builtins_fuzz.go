@@ -66,6 +66,10 @@ func MutateInput(seed string, rng *rand.Rand) string {
 
 // RunFuzz executes automated fuzz testing on a callable function.
 func RunFuzz(targetFn object.Object, iterations int, initialSeeds []string) map[string]interface{} {
+	return runFuzzWithVM(GetActiveVM(), targetFn, iterations, initialSeeds)
+}
+
+func runFuzzWithVM(vmCtx any, targetFn object.Object, iterations int, initialSeeds []string) map[string]interface{} {
 	if iterations <= 0 {
 		iterations = 500
 	}
@@ -98,7 +102,7 @@ func RunFuzz(targetFn object.Object, iterations int, initialSeeds []string) map[
 				}
 			}()
 
-			res, err := ExecuteCallable(targetFn, inputObj)
+			res, err := vmExecuteCallable(vmCtx, targetFn, inputObj)
 			if err != nil {
 				crashed = true
 				crashInput = input
@@ -128,60 +132,64 @@ func RunFuzz(targetFn object.Object, iterations int, initialSeeds []string) map[
 }
 
 func init() {
-	RegisterBuiltin("fuzz", &object.Builtin{
-		Fn: func(args ...object.Object) object.Object {
-			if len(args) < 1 {
-				return &object.Error{Message: "fuzz requires at least 1 callable argument"}
-			}
+	RegisterBuiltin("fuzz", newVMBuiltin(func(vmCtx any, args ...object.Object) object.Object {
+		if len(args) < 1 {
+			return &object.Error{Message: "fuzz requires at least 1 callable argument"}
+		}
 
-			targetFn := args[0]
-			iterations := 250
-			var seeds []string
+		targetFn := args[0]
+		iterations := 250
+		var seeds []string
 
-			if len(args) >= 2 {
-				if intObj, ok := args[1].(*object.Integer); ok && intObj.Value > 0 {
-					iterations = int(intObj.Value)
-				} else if optHash, ok := args[1].(*object.Hash); ok {
-					for _, pair := range optHash.Pairs {
-						k := pair.Key.Inspect()
-						if k == "iterations" || k == "count" {
-							if intO, ok := pair.Value.(*object.Integer); ok {
-								iterations = int(intO.Value)
-							}
-						} else if k == "corpus" || k == "seeds" {
-							if arrO, ok := pair.Value.(*object.Array); ok {
-								for _, el := range arrO.Elements {
+		if len(args) >= 2 {
+			if intObj, ok := args[1].(*object.Integer); ok && intObj.Value > 0 {
+				iterations = int(intObj.Value)
+			} else if optHash, ok := args[1].(*object.Hash); ok {
+				optHash.Mu.RLock()
+				for _, pair := range optHash.Pairs {
+					k := pair.Key.Inspect()
+					if k == "iterations" || k == "count" {
+						if intO, ok := pair.Value.(*object.Integer); ok && intO.Value > 0 {
+							iterations = int(intO.Value)
+						}
+					} else if k == "corpus" || k == "seeds" {
+						if arrO, ok := pair.Value.(*object.Array); ok {
+							arrO.Mu.RLock()
+							for _, el := range arrO.Elements {
+								if el != nil {
 									seeds = append(seeds, el.Inspect())
 								}
 							}
+							arrO.Mu.RUnlock()
 						}
 					}
 				}
+				optHash.Mu.RUnlock()
 			}
+		}
 
-			res := RunFuzz(targetFn, iterations, seeds)
+		res := runFuzzWithVM(vmCtx, targetFn, iterations, seeds)
 
-			h := &object.Hash{Pairs: make(map[object.HashKey]object.HashPair)}
-			setPair := func(k string, v object.Object) {
-				key := &object.String{Value: k}
-				h.Pairs[key.HashKey()] = object.HashPair{Key: key, Value: v}
-			}
+		h := &object.Hash{Pairs: make(map[object.HashKey]object.HashPair)}
+		setPair := func(k string, v object.Object) {
+			key := &object.String{Value: k}
+			h.Pairs[key.HashKey()] = object.HashPair{Key: key, Value: v}
+		}
 
-			crashed := res["crashed"].(bool)
-			if crashed {
-				setPair("crashed", True)
-				setPair("crash_input", &object.String{Value: res["crash_input"].(string)})
-				setPair("crash_error", &object.String{Value: res["crash_error"].(string)})
-				setPair("crash_iteration", &object.Integer{Value: int64(res["crash_iteration"].(int))})
-			} else {
-				setPair("crashed", False)
-				setPair("crash_input", Null)
-				setPair("crash_error", Null)
-				setPair("crash_iteration", &object.Integer{Value: 0})
-			}
-			setPair("iterations", &object.Integer{Value: int64(res["iterations"].(int))})
+		crashed := res["crashed"].(bool)
+		if crashed {
+			setPair("crashed", True)
+			setPair("crash_input", &object.String{Value: res["crash_input"].(string)})
+			setPair("crash_error", &object.String{Value: res["crash_error"].(string)})
+			setPair("crash_iteration", &object.Integer{Value: int64(res["crash_iteration"].(int))})
+		} else {
+			setPair("crashed", False)
+			setPair("crash_input", Null)
+			setPair("crash_error", Null)
+			setPair("crash_iteration", &object.Integer{Value: 0})
+		}
+		setPair("iterations", &object.Integer{Value: int64(res["iterations"].(int))})
 
-			return h
-		},
-	})
+		return h
+	}))
 }

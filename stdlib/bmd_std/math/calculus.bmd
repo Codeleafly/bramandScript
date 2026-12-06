@@ -9,6 +9,9 @@ let diff = fn(f, x, h) {
         if abs_x < 1.0 { abs_x = 1.0; }
         step = 0.0000001 * abs_x;
     }
+    if step == 0 || step == 0.0 {
+        panic("calculus.diff: step size h cannot be zero");
+    }
     return (f(x + step) - f(x - step)) / (2.0 * step);
 };
 
@@ -19,6 +22,9 @@ let diff_forward = fn(f, x, h) {
         if abs_x < 0 { abs_x = -abs_x; }
         if abs_x < 1.0 { abs_x = 1.0; }
         step = 0.0000001 * abs_x;
+    }
+    if step == 0 || step == 0.0 {
+        panic("calculus.diff_forward: step size h cannot be zero");
     }
     return (f(x + step) - f(x)) / step;
 };
@@ -31,6 +37,9 @@ let diff_backward = fn(f, x, h) {
         if abs_x < 1.0 { abs_x = 1.0; }
         step = 0.0000001 * abs_x;
     }
+    if step == 0 || step == 0.0 {
+        panic("calculus.diff_backward: step size h cannot be zero");
+    }
     return (f(x) - f(x - step)) / step;
 };
 
@@ -42,16 +51,25 @@ let diff2 = fn(f, x, h) {
         if abs_x < 1.0 { abs_x = 1.0; }
         step = 0.00001 * abs_x;
     }
+    if step == 0 || step == 0.0 {
+        panic("calculus.diff2: step size h cannot be zero");
+    }
     return (f(x + step) - (2.0 * f(x)) + f(x - step)) / (step * step);
 };
 
 let integrate_simpson = fn(f, a, b, n) {
     let intervals = 100;
     if n != null { intervals = n; }
+    if intervals <= 0 {
+        panic("calculus.integrate_simpson: intervals n must be > 0");
+    }
+    if a == b {
+        return 0.0;
+    }
     if intervals % 2 != 0 {
         intervals = intervals + 1;
     }
-    let h = (b - a) / intervals;
+    let h = (b - a) / (intervals * 1.0);
     let s = f(a) + f(b);
 
     let i = 1;
@@ -70,7 +88,13 @@ let integrate_simpson = fn(f, a, b, n) {
 let integrate_trapezoid = fn(f, a, b, n) {
     let intervals = 100;
     if n != null { intervals = n; }
-    let h = (b - a) / intervals;
+    if intervals <= 0 {
+        panic("calculus.integrate_trapezoid: intervals n must be > 0");
+    }
+    if a == b {
+        return 0.0;
+    }
+    let h = (b - a) / (intervals * 1.0);
     let s = (f(a) + f(b)) / 2.0;
 
     let i = 1;
@@ -82,6 +106,9 @@ let integrate_trapezoid = fn(f, a, b, n) {
 };
 
 let integrate_gauss = fn(f, a, b) {
+    if a == b {
+        return 0.0;
+    }
     // 5-point Gauss-Legendre quadrature
     let t0 = 0.0;
     let w0 = 0.5688888888888889;
@@ -126,8 +153,11 @@ let _adapt_simpson_step = fn(f, a, b, eps, s0, fa, fb, fc, depth) {
 };
 
 let integrate_adaptive = fn(f, a, b, tol) {
+    if a == b {
+        return 0.0;
+    }
     let eps = 0.0000001;
-    if tol != null { eps = tol; }
+    if tol != null && tol > 0.0 { eps = tol; }
     let c = (a + b) / 2.0;
     let fa = f(a);
     let fb = f(b);

@@ -139,6 +139,11 @@ func (m *Manifest) Validate() error {
 	if !packageNameRegex.MatchString(trimmedName) {
 		return fmt.Errorf("manifest validation error: invalid package name '%s'", trimmedName)
 	}
+	for _, seg := range strings.Split(trimmedName, "/") {
+		if seg == "." || seg == ".." || seg == "" {
+			return fmt.Errorf("manifest validation error: invalid package name segment '%s' in '%s'", seg, trimmedName)
+		}
+	}
 
 	trimmedVer := strings.TrimSpace(m.Version)
 	if trimmedVer == "" {

@@ -11,6 +11,9 @@ import (
 // FormatBytecode renders a complete disassembled representation of Bytecode,
 // including instructions, constant values, and nested functions.
 func FormatBytecode(bc *Bytecode) string {
+	if bc == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("\n✦ BramandScript Bytecode Disassembly\n")
 	out.WriteString("────────────────────────────────────────────────────────────────────────────\n")
@@ -21,8 +24,12 @@ func FormatBytecode(bc *Bytecode) string {
 		out.WriteString("  (empty)\n")
 	} else {
 		for i, c := range bc.Constants {
+			if c == nil {
+				out.WriteString(fmt.Sprintf("  [%03d] %-18s %s\n", i, "NULL", "null"))
+				continue
+			}
 			out.WriteString(fmt.Sprintf("  [%03d] %-18s %s\n", i, c.Type(), c.Inspect()))
-			if fn, ok := c.(*object.CompiledFunction); ok {
+			if fn, ok := c.(*object.CompiledFunction); ok && fn != nil {
 				out.WriteString(fmt.Sprintf("        Parameters: %d, Locals: %d\n", fn.NumParameters, fn.NumLocals))
 				out.WriteString("        Instructions:\n")
 				out.WriteString(FormatInstructions(fn.Instructions, bc.Constants, "        "))
@@ -46,12 +53,46 @@ func FormatInstructions(ins code.Instructions, constants []object.Object, indent
 		}
 
 		operands, read := code.ReadOperands(def, ins[i+1:])
+		if len(operands) != len(def.OperandWidths) {
+			fmt.Fprintf(&out, "%s%04d %-22s ERROR: truncated operands (got %d, want %d)\n",
+				indent, i, def.Name, len(operands), len(def.OperandWidths))
+			break
+		}
+
 		extra := ""
-		if def.Name == "OpConstant" && len(operands) > 0 {
-			cIdx := operands[0]
-			if cIdx < len(constants) {
-				extra = fmt.Sprintf(" ; constant: %s", constants[cIdx].Inspect())
+		switch def.Name {
+		case "OpConstant":
+			if len(operands) > 0 {
+				cIdx := operands[0]
+				if cIdx >= 0 && cIdx < len(constants) {
+					if constants[cIdx] == nil {
+						extra = " ; constant: null"
+					} else {
+						extra = fmt.Sprintf(" ; constant: %s", constants[cIdx].Inspect())
+					}
+				}
 			}
+		case "OpClosure":
+			if len(operands) >= 2 {
+				cIdx := operands[0]
+				numFree := operands[1]
+				if cIdx >= 0 && cIdx < len(constants) {
+					if fn, ok := constants[cIdx].(*object.CompiledFunction); ok && fn != nil {
+						extra = fmt.Sprintf(" ; fn: %s (free: %d)", fn.Name, numFree)
+					} else if constants[cIdx] != nil {
+						extra = fmt.Sprintf(" ; closure: %s (free: %d)", constants[cIdx].Inspect(), numFree)
+					}
+				}
+			}
+		case "OpGetBuiltin":
+			if len(operands) > 0 {
+				bIdx := operands[0]
+				if bIdx >= 0 && bIdx < len(Builtins) {
+					extra = fmt.Sprintf(" ; builtin: %s", Builtins[bIdx].Name)
+				}
+			}
+		case "OpSpawnSpread":
+			extra = " ; spread-expanded spawn"
 		}
 
 		var operandStrs []string

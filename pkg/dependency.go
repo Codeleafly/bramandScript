@@ -35,6 +35,29 @@ type depRequestInfo struct {
 	name          string
 	version       string
 	requestedFrom string
+	fromDir       string
+}
+
+func validateDepNameAndVer(depName, depVer string) error {
+	if strings.TrimSpace(depName) == "" {
+		return fmt.Errorf("dependency name cannot be empty")
+	}
+	if strings.ContainsRune(depName, 0) || strings.ContainsRune(depVer, 0) {
+		return fmt.Errorf("invalid NUL byte in dependency specification")
+	}
+	isRel := strings.HasPrefix(depName, "./") || strings.HasPrefix(depName, "../")
+	if !isRel {
+		if strings.HasPrefix(depName, "/") || strings.HasPrefix(depName, "\\") || strings.Contains(depName, "\\") {
+			return fmt.Errorf("invalid dependency name '%s': unexpected path separator", depName)
+		}
+		if strings.Contains("/"+filepath.ToSlash(depName)+"/", "/../") {
+			return fmt.Errorf("invalid dependency name '%s': path traversal not allowed", depName)
+		}
+	}
+	if strings.Contains(depVer, "..") || strings.Contains(depVer, "/") || strings.Contains(depVer, "\\") {
+		return fmt.Errorf("invalid dependency version '%s' for '%s'", depVer, depName)
+	}
+	return nil
 }
 
 // Get inspects the bmdpkg.json file in projectDir, verifies if each dependency
@@ -74,124 +97,187 @@ func Get(projectDir string, baseDir ...string) (*GetResult, error) {
 		inst.Offline = true
 	}
 
-	// 1. Collect all dependency requests (direct & transitive)
+	// 1. Iteratively discover, resolve, and install all direct & transitive dependencies
 	allRequests := make(map[string][]depRequestInfo)
-	queue := make([]depRequestInfo, 0)
+	seenReq := make(map[string]bool)
+	installedMap := make(map[string]DependencyItem)
+	inspectedDirs := make(map[string]bool)
+	visitedEdges := make(map[string]bool)
+	diamondResMap := make(map[string]DiamondResolution)
+	finalTargets := make(map[string]struct {
+		versions        []string
+		callers         []string
+		diamondResolved bool
+	})
 
-	// Enqueue direct dependencies
-	for depName, depVer := range manifest.Dependencies {
-		req := depRequestInfo{
+	pendingQueue := make([]depRequestInfo, 0, len(manifest.Dependencies))
+	directNames := make([]string, 0, len(manifest.Dependencies))
+	for depName := range manifest.Dependencies {
+		directNames = append(directNames, depName)
+	}
+	sort.Strings(directNames)
+	for _, depName := range directNames {
+		pendingQueue = append(pendingQueue, depRequestInfo{
 			name:          depName,
-			version:       depVer,
+			version:       manifest.Dependencies[depName],
 			requestedFrom: "root",
-		}
-		queue = append(queue, req)
+			fromDir:       projectDir,
+		})
 	}
 
-	visitedDirs := make(map[string]bool)
+	enqueueTransitive := func(parentName, parentVer, regDir string) {
+		if regDir == "" || inspectedDirs[regDir] {
+			return
+		}
+		inspectedDirs[regDir] = true
+		subManifestPath := filepath.Join(regDir, "bmdpkg.json")
+		subM, err := ReadManifest(subManifestPath)
+		if err != nil || len(subM.Dependencies) == 0 {
+			return
+		}
+		subNames := make([]string, 0, len(subM.Dependencies))
+		for subName := range subM.Dependencies {
+			subNames = append(subNames, subName)
+		}
+		sort.Strings(subNames)
+		for _, subName := range subNames {
+			subVer := subM.Dependencies[subName]
+			// Break direct self-cycles
+			if subName == parentName {
+				continue
+			}
+			edgeKey := parentName + "@" + parentVer + "->" + subName + "@" + subVer
+			if visitedEdges[edgeKey] {
+				continue
+			}
+			visitedEdges[edgeKey] = true
+			pendingQueue = append(pendingQueue, depRequestInfo{
+				name:          subName,
+				version:       subVer,
+				requestedFrom: parentName,
+				fromDir:       regDir,
+			})
+		}
+	}
 
-	// Process queue to discover transitive dependencies
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
+	for len(pendingQueue) > 0 {
+		// Drain current wave of pending dependency requests (and pre-inspect cached packages)
+		for len(pendingQueue) > 0 {
+			current := pendingQueue[0]
+			pendingQueue = pendingQueue[1:]
 
-		allRequests[current.name] = append(allRequests[current.name], current)
+			reqKey := current.name + "\x00" + current.version + "\x00" + current.requestedFrom
+			if !seenReq[reqKey] {
+				seenReq[reqKey] = true
+				allRequests[current.name] = append(allRequests[current.name], current)
+			}
 
-		// Check if package is already in registry or local path
-		regDir, ok := locateDependencyRegistryDir(current.name, current.version, projectDir, base)
-		if ok && regDir != "" && !visitedDirs[regDir] {
-			visitedDirs[regDir] = true
-			// Inspect transitive dependencies
-			subManifestPath := filepath.Join(regDir, "bmdpkg.json")
-			if subM, err := ReadManifest(subManifestPath); err == nil && len(subM.Dependencies) > 0 {
-				for subName, subVer := range subM.Dependencies {
-					queue = append(queue, depRequestInfo{
-						name:          subName,
-						version:       subVer,
-						requestedFrom: current.name,
-					})
+			if regDir, ok := locateDependencyRegistryDir(current.name, current.version, current.fromDir, base); ok && regDir != "" {
+				enqueueTransitive(current.name, current.version, regDir)
+			}
+		}
+
+		// Resolve and install all known packages for this wave
+		pkgNames := make([]string, 0, len(allRequests))
+		for k := range allRequests {
+			pkgNames = append(pkgNames, k)
+		}
+		sort.Strings(pkgNames)
+
+		for _, pkgName := range pkgNames {
+			requests := allRequests[pkgName]
+			var versionsRequested []string
+			var callers []string
+			verFromDir := make(map[string]string)
+			for _, r := range requests {
+				versionsRequested = append(versionsRequested, r.version)
+				callers = append(callers, r.requestedFrom)
+				if _, exists := verFromDir[r.version]; !exists {
+					verFromDir[r.version] = r.fromDir
+				}
+			}
+			versionsRequested = uniqueStrings(versionsRequested)
+			callers = uniqueStrings(callers)
+
+			var targetVers []string
+			diamondResolved := false
+
+			if len(versionsRequested) > 1 {
+				diamond, err := ResolveDiamondConflict(pkgName, versionsRequested)
+				if err == nil {
+					diamondResMap[pkgName] = *diamond
+					diamondResolved = true
+					if diamond.IsCompatible {
+						targetVers = []string{diamond.ResolvedVersion}
+					} else {
+						targetVers = diamond.SideBySide
+					}
+				} else {
+					targetVers = versionsRequested
+				}
+			} else {
+				delete(diamondResMap, pkgName)
+				targetVers = []string{versionsRequested[0]}
+			}
+
+			finalTargets[pkgName] = struct {
+				versions        []string
+				callers         []string
+				diamondResolved bool
+			}{
+				versions:        targetVers,
+				callers:         callers,
+				diamondResolved: diamondResolved,
+			}
+
+			for _, ver := range targetVers {
+				installKey := pkgName + "\x00" + ver
+				item, alreadyProcessed := installedMap[installKey]
+				if !alreadyProcessed {
+					reqDir := verFromDir[ver]
+					if reqDir == "" {
+						reqDir = requests[0].fromDir
+					}
+					item = inst.installOrCheckDependency(pkgName, ver, reqDir, base)
+				}
+				item.RequestedFrom = callers
+				item.DiamondResolved = diamondResolved
+				if diamondResolved {
+					item.ResolvedVersion = ver
+				}
+				installedMap[installKey] = item
+
+				if item.RegistryDir != "" {
+					enqueueTransitive(pkgName, ver, item.RegistryDir)
 				}
 			}
 		}
 	}
 
-	// 2. Sort package names for deterministic processing
-	var pkgNames []string
-	for k := range allRequests {
+	// 2. Assemble deterministic GetResult from converged resolution state
+	pkgNames := make([]string, 0, len(finalTargets))
+	for k := range finalTargets {
 		pkgNames = append(pkgNames, k)
 	}
 	sort.Strings(pkgNames)
 
-	// 3. Resolve and install each package
 	for _, pkgName := range pkgNames {
-		requests := allRequests[pkgName]
-
-		var versionsRequested []string
-		var callers []string
-		for _, r := range requests {
-			versionsRequested = append(versionsRequested, r.version)
-			callers = append(callers, r.requestedFrom)
+		if dr, ok := diamondResMap[pkgName]; ok {
+			res.DiamondResolutions = append(res.DiamondResolutions, dr)
 		}
-		versionsRequested = uniqueStrings(versionsRequested)
-		callers = uniqueStrings(callers)
-
-		if len(versionsRequested) > 1 {
-			// Diamond dependency detected!
-			diamond, err := ResolveDiamondConflict(pkgName, versionsRequested)
-			if err == nil {
-				res.DiamondResolutions = append(res.DiamondResolutions, *diamond)
-
-				if diamond.IsCompatible {
-					// Install single highest compatible version
-					resolvedVer := diamond.ResolvedVersion
-					item := inst.installOrCheckDependency(pkgName, resolvedVer, projectDir, base)
-					item.DiamondResolved = true
-					item.RequestedFrom = callers
-					item.ResolvedVersion = resolvedVer
-
-					if item.Status == "CACHED" {
-						res.CachedCount++
-					} else if item.Status == "FETCHED" {
-						res.FetchedCount++
-					} else {
-						res.FailedCount++
-					}
-					res.Dependencies = append(res.Dependencies, item)
-					continue
-				} else {
-					// Incompatible: Install side-by-side versions in registry
-					for _, ver := range diamond.SideBySide {
-						item := inst.installOrCheckDependency(pkgName, ver, projectDir, base)
-						item.DiamondResolved = true
-						item.RequestedFrom = callers
-						item.ResolvedVersion = ver
-
-						if item.Status == "CACHED" {
-							res.CachedCount++
-						} else if item.Status == "FETCHED" {
-							res.FetchedCount++
-						} else {
-							res.FailedCount++
-						}
-						res.Dependencies = append(res.Dependencies, item)
-					}
-					continue
-				}
+		ft := finalTargets[pkgName]
+		for _, ver := range ft.versions {
+			installKey := pkgName + "\x00" + ver
+			item := installedMap[installKey]
+			if item.Status == "CACHED" {
+				res.CachedCount++
+			} else if item.Status == "FETCHED" {
+				res.FetchedCount++
+			} else {
+				res.FailedCount++
 			}
+			res.Dependencies = append(res.Dependencies, item)
 		}
-
-		// Single version requested
-		targetVer := versionsRequested[0]
-		item := inst.installOrCheckDependency(pkgName, targetVer, projectDir, base)
-		item.RequestedFrom = callers
-		if item.Status == "CACHED" {
-			res.CachedCount++
-		} else if item.Status == "FETCHED" {
-			res.FetchedCount++
-		} else {
-			res.FailedCount++
-		}
-		res.Dependencies = append(res.Dependencies, item)
 	}
 
 	return res, nil
@@ -201,6 +287,12 @@ func (inst *Installer) installOrCheckDependency(depName, depVer, projectDir, bas
 	item := DependencyItem{
 		Name:    depName,
 		Version: depVer,
+	}
+
+	if err := validateDepNameAndVer(depName, depVer); err != nil {
+		item.Status = "ERROR"
+		item.Error = err
+		return item
 	}
 
 	isCached, regDir, secNotice := checkRegistryDependency(depName, depVer, projectDir, base)
@@ -213,7 +305,17 @@ func (inst *Installer) installOrCheckDependency(depName, depVer, projectDir, bas
 
 	target := depName
 	if strings.HasPrefix(depName, "./") || strings.HasPrefix(depName, "../") {
-		target = filepath.Join(projectDir, depName)
+		joined := filepath.Clean(filepath.Join(projectDir, depName))
+		// Prevent transitive packages inside the registry from escaping the registry via ../
+		regRoot := filepath.Clean(GetRegistryDir(base))
+		if relReg, err := filepath.Rel(regRoot, filepath.Clean(projectDir)); err == nil && !strings.HasPrefix(relReg, "..") {
+			if relTarget, err := filepath.Rel(regRoot, joined); err != nil || strings.HasPrefix(relTarget, "..") {
+				item.Status = "ERROR"
+				item.Error = fmt.Errorf("relative dependency '%s' escapes registry boundary", depName)
+				return item
+			}
+		}
+		target = joined
 	} else if strings.HasPrefix(depName, "github.com/") && !strings.Contains(depName, "@") {
 		target = depName + "@" + depVer
 	} else if strings.HasPrefix(depName, "local/") && !strings.Contains(depName, "@") {

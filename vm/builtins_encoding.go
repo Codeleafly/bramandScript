@@ -221,7 +221,9 @@ func init() {
 				return &object.Error{Message: fmt.Sprintf("first argument must be ARRAY, got %s", args[0].Type())}
 			}
 			arr.Mu.RLock()
-			defer arr.Mu.RUnlock()
+			elems := make([]object.Object, len(arr.Elements))
+			copy(elems, arr.Elements)
+			arr.Mu.RUnlock()
 
 			delimiter := ','
 			if len(args) >= 2 {
@@ -235,7 +237,11 @@ func init() {
 				if hArr, ok := args[2].(*object.Array); ok {
 					hArr.Mu.RLock()
 					for _, el := range hArr.Elements {
-						customHeaders = append(customHeaders, el.Inspect())
+						if el == nil {
+							customHeaders = append(customHeaders, "null")
+						} else {
+							customHeaders = append(customHeaders, el.Inspect())
+						}
 					}
 					hArr.Mu.RUnlock()
 				}
@@ -245,7 +251,7 @@ func init() {
 			w := csv.NewWriter(&buf)
 			w.Comma = delimiter
 
-			if len(arr.Elements) == 0 {
+			if len(elems) == 0 {
 				if len(customHeaders) > 0 {
 					_ = w.Write(customHeaders)
 					w.Flush()
@@ -254,7 +260,7 @@ func init() {
 			}
 
 			// Check first element to see if array of arrays or array of hashes
-			first := arr.Elements[0]
+			first := elems[0]
 			if h, ok := first.(*object.Hash); ok {
 				// Array of hashes
 				headers := customHeaders
@@ -272,7 +278,7 @@ func init() {
 				}
 				_ = w.Write(headers)
 
-				for _, elem := range arr.Elements {
+				for _, elem := range elems {
 					rowHash, ok := elem.(*object.Hash)
 					if !ok {
 						continue
@@ -282,7 +288,9 @@ func init() {
 					for j, header := range headers {
 						k := (&object.String{Value: header}).HashKey()
 						if p, ok := rowHash.Pairs[k]; ok {
-							if s, ok := p.Value.(*object.String); ok {
+							if p.Value == nil {
+								record[j] = ""
+							} else if s, ok := p.Value.(*object.String); ok {
 								record[j] = s.Value
 							} else {
 								record[j] = p.Value.Inspect()
@@ -299,18 +307,22 @@ func init() {
 				if len(customHeaders) > 0 {
 					_ = w.Write(customHeaders)
 				}
-				for _, elem := range arr.Elements {
+				for _, elem := range elems {
 					if subArr, ok := elem.(*object.Array); ok {
 						subArr.Mu.RLock()
-						rec := make([]string, len(subArr.Elements))
-						for j, cell := range subArr.Elements {
-							if s, ok := cell.(*object.String); ok {
+						subElems := make([]object.Object, len(subArr.Elements))
+						copy(subElems, subArr.Elements)
+						subArr.Mu.RUnlock()
+						rec := make([]string, len(subElems))
+						for j, cell := range subElems {
+							if cell == nil {
+								rec[j] = ""
+							} else if s, ok := cell.(*object.String); ok {
 								rec[j] = s.Value
 							} else {
 								rec[j] = cell.Inspect()
 							}
 						}
-						subArr.Mu.RUnlock()
 						_ = w.Write(rec)
 					}
 				}

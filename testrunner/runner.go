@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -31,19 +32,36 @@ func Run(opts RunnerOptions) int {
 	vm.SetTestRunnerActive(true)
 	defer vm.SetTestRunnerActive(false)
 
+	// Preserve and restore CWD so tests cannot mutate caller working directory.
+	origCwd, cwdErr := os.Getwd()
+	if cwdErr == nil {
+		defer func() {
+			_ = os.Chdir(origCwd)
+		}()
+	}
+
 	// Ensure ./bramand binary exists for subprocess-based tests (tests 24-27)
-	createdSymlink := false
-	if _, err := os.Stat("./bramand"); err != nil {
-		exe, err := os.Executable()
-		if err == nil {
-			if os.Symlink(exe, "./bramand") == nil {
-				createdSymlink = true
+	// without leaving stale symlinks or pointing to a `go test` binary.
+	createdSymlinkPath := ""
+	if cwdErr == nil {
+		binName := "bramand"
+		if runtime.GOOS == "windows" {
+			binName = "bramand.exe"
+		}
+		candPath := filepath.Join(origCwd, binName)
+		if _, lstatErr := os.Lstat(candPath); os.IsNotExist(lstatErr) {
+			if exe, exeErr := os.Executable(); exeErr == nil {
+				if !strings.HasSuffix(exe, ".test") && !strings.HasSuffix(exe, ".test.exe") {
+					if os.Symlink(exe, candPath) == nil {
+						createdSymlinkPath = candPath
+					}
+				}
 			}
 		}
 	}
 	defer func() {
-		if createdSymlink {
-			_ = os.Remove("./bramand")
+		if createdSymlinkPath != "" {
+			_ = os.Remove(createdSymlinkPath)
 		}
 	}()
 
@@ -66,6 +84,10 @@ func Run(opts RunnerOptions) int {
 
 	for _, file := range files {
 		fileRes := runSingleTestFile(file, opts.Verbose)
+		if cwdErr == nil {
+			// Restore CWD between test files in case a test changed directory
+			_ = os.Chdir(origCwd)
+		}
 		results = append(results, fileRes)
 
 		if fileRes.Passed {
@@ -138,31 +160,53 @@ func runSingleTestFile(filePath string, verbose bool) FileTestResult {
 
 	comp := compiler.New()
 	comp.SetBaseDir(filepath.Dir(filePath))
+	comp.SetCurrentFile(filePath, source)
 	if err := comp.Compile(program); err != nil {
 		fmt.Printf("  %s[FAIL] CompileError: %s%s\n", diagnostics.ColorRed, err, diagnostics.ColorReset)
 		return FileTestResult{Path: filePath, Passed: false, Duration: time.Since(start), Error: err.Error()}
 	}
 
-	vm.ResetTestContext(false)
+	vm.ResetTestContext(!verbose)
 	machine := vm.New(comp.Bytecode())
 	runErr := machine.Run()
 
 	fileDuration := time.Since(start)
 	ctx := vm.GetTestContext()
-	cases := make([]vm.TestCaseResult, len(ctx.Cases))
-	copy(cases, ctx.Cases)
+	cases, totalPassed, totalFailed := ctx.Snapshot()
+
+	if !verbose {
+		for _, tc := range cases {
+			if !tc.Passed {
+				label := tc.Name
+				if tc.Suite != "" {
+					label = tc.Suite + " :: " + tc.Name
+				}
+				fmt.Printf("  %s[FAIL] %s (%v)%s\n", diagnostics.ColorRed, label, tc.Duration, diagnostics.ColorReset)
+				if tc.Error != "" {
+					fmt.Printf("    %s--> %s%s\n", diagnostics.ColorRed, tc.Error, diagnostics.ColorReset)
+				}
+			}
+		}
+	}
 
 	if runErr != nil {
 		fmt.Printf("  %s[FAIL] RuntimeError: %s%s\n", diagnostics.ColorRed, runErr.Error(), diagnostics.ColorReset)
 		return FileTestResult{Path: filePath, Passed: false, Duration: fileDuration, Cases: cases, Error: runErr.Error()}
 	}
 
-	if ctx.TotalFailed > 0 {
+	if totalFailed > 0 {
+		if verbose {
+			fmt.Printf("  %s· completed in %v (%d passed, %d failed)%s\n", diagnostics.ColorDim, fileDuration, totalPassed, totalFailed, diagnostics.ColorReset)
+		}
 		return FileTestResult{Path: filePath, Passed: false, Duration: fileDuration, Cases: cases, Error: "Test block failure"}
 	}
 
 	if len(cases) == 0 {
 		fmt.Printf("  %s[OK] All top-level assertions passed (%v)%s\n", diagnostics.ColorGreen, fileDuration, diagnostics.ColorReset)
+	} else if !verbose {
+		fmt.Printf("  %s[OK] %d/%d test case(s) passed (%v)%s\n", diagnostics.ColorGreen, totalPassed, len(cases), fileDuration, diagnostics.ColorReset)
+	} else {
+		fmt.Printf("  %s· completed in %v (%d passed, 0 failed)%s\n", diagnostics.ColorDim, fileDuration, totalPassed, diagnostics.ColorReset)
 	}
 
 	return FileTestResult{Path: filePath, Passed: true, Duration: fileDuration, Cases: cases}

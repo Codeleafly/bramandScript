@@ -35,9 +35,14 @@ func (p *Program) TokenLiteral() string {
 }
 
 func (p *Program) String() string {
+	if p == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	for _, s := range p.Statements {
-		out.WriteString(s.String())
+		if s != nil {
+			out.WriteString(s.String())
+		}
 	}
 	return out.String()
 }
@@ -52,8 +57,16 @@ type LetStatement struct {
 }
 
 func (ls *LetStatement) statementNode()       {}
-func (ls *LetStatement) TokenLiteral() string { return ls.Token.Literal }
+func (ls *LetStatement) TokenLiteral() string {
+	if ls == nil {
+		return ""
+	}
+	return ls.Token.Literal
+}
 func (ls *LetStatement) String() string {
+	if ls == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString(ls.TokenLiteral() + " ")
 	if ls.Name != nil {
@@ -77,8 +90,16 @@ type ConstStatement struct {
 }
 
 func (cs *ConstStatement) statementNode()       {}
-func (cs *ConstStatement) TokenLiteral() string { return cs.Token.Literal }
+func (cs *ConstStatement) TokenLiteral() string {
+	if cs == nil {
+		return ""
+	}
+	return cs.Token.Literal
+}
 func (cs *ConstStatement) String() string {
+	if cs == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString(cs.TokenLiteral() + " ")
 	if cs.Name != nil {
@@ -104,8 +125,14 @@ type ReassignStatement struct {
 func (rs *ReassignStatement) statementNode()       {}
 func (rs *ReassignStatement) TokenLiteral() string { return rs.Token.Literal }
 func (rs *ReassignStatement) String() string {
+	if rs == nil {
+		return ""
+	}
 	var out bytes.Buffer
-	out.WriteString(rs.Name.String() + " " + rs.Operator + " ")
+	if rs.Name != nil {
+		out.WriteString(rs.Name.String())
+	}
+	out.WriteString(" " + rs.Operator + " ")
 	if rs.Value != nil {
 		out.WriteString(rs.Value.String())
 	}
@@ -119,8 +146,16 @@ type ReturnStatement struct {
 }
 
 func (rs *ReturnStatement) statementNode()       {}
-func (rs *ReturnStatement) TokenLiteral() string { return rs.Token.Literal }
+func (rs *ReturnStatement) TokenLiteral() string {
+	if rs == nil {
+		return ""
+	}
+	return rs.Token.Literal
+}
 func (rs *ReturnStatement) String() string {
+	if rs == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString(rs.TokenLiteral() + " ")
 	if rs.ReturnValue != nil {
@@ -141,11 +176,24 @@ type IndexAssignStatement struct {
 func (ias *IndexAssignStatement) statementNode()       {}
 func (ias *IndexAssignStatement) TokenLiteral() string { return ias.Token.Literal }
 func (ias *IndexAssignStatement) String() string {
+	if ias == nil {
+		return ""
+	}
 	op := ias.Operator
 	if op == "" {
 		op = "="
 	}
-	return ias.Left.String() + "[" + ias.Index.String() + "] " + op + " " + ias.Value.String() + ";"
+	var leftStr, idxStr, valStr string
+	if ias.Left != nil {
+		leftStr = ias.Left.String()
+	}
+	if ias.Index != nil {
+		idxStr = ias.Index.String()
+	}
+	if ias.Value != nil {
+		valStr = ias.Value.String()
+	}
+	return leftStr + "[" + idxStr + "] " + op + " " + valStr + ";"
 }
 
 type ForInStatement struct {
@@ -159,13 +207,25 @@ type ForInStatement struct {
 func (fis *ForInStatement) statementNode()       {}
 func (fis *ForInStatement) TokenLiteral() string { return fis.Token.Literal }
 func (fis *ForInStatement) String() string {
+	if fis == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("for ")
 	if fis.Index != nil {
 		out.WriteString(fis.Index.String() + ", ")
 	}
-	out.WriteString(fis.Item.String() + " in " + fis.Iterable.String() + " ")
-	out.WriteString(fis.Body.String())
+	if fis.Item != nil {
+		out.WriteString(fis.Item.String())
+	}
+	out.WriteString(" in ")
+	if fis.Iterable != nil {
+		out.WriteString(fis.Iterable.String())
+	}
+	out.WriteString(" ")
+	if fis.Body != nil {
+		out.WriteString(fis.Body.String())
+	}
 	return out.String()
 }
 
@@ -180,6 +240,9 @@ type TryCatchStatement struct {
 func (tcs *TryCatchStatement) statementNode()       {}
 func (tcs *TryCatchStatement) TokenLiteral() string { return tcs.Token.Literal }
 func (tcs *TryCatchStatement) String() string {
+	if tcs == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("try ")
 	if tcs.Block != nil {
@@ -207,6 +270,9 @@ type ThrowStatement struct {
 func (ts *ThrowStatement) statementNode()       {}
 func (ts *ThrowStatement) TokenLiteral() string { return ts.Token.Literal }
 func (ts *ThrowStatement) String() string {
+	if ts == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("throw ")
 	if ts.Value != nil {
@@ -224,6 +290,9 @@ type DeferStatement struct {
 func (ds *DeferStatement) statementNode()       {}
 func (ds *DeferStatement) TokenLiteral() string { return ds.Token.Literal }
 func (ds *DeferStatement) String() string {
+	if ds == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("defer ")
 	if ds.Call != nil {
@@ -242,6 +311,9 @@ type ImportStatement struct {
 func (is *ImportStatement) statementNode()       {}
 func (is *ImportStatement) TokenLiteral() string { return is.Token.Literal }
 func (is *ImportStatement) String() string {
+	if is == nil {
+		return ""
+	}
 	if is.Alias != "" {
 		return "import \"" + is.Path + "\" as " + is.Alias + ";"
 	}
@@ -259,19 +331,46 @@ type StructStatement struct {
 func (ss *StructStatement) statementNode()       {}
 func (ss *StructStatement) TokenLiteral() string { return ss.Token.Literal }
 func (ss *StructStatement) String() string {
+	if ss == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("struct ")
-	out.WriteString(ss.Name.String())
+	if ss.Name != nil {
+		out.WriteString(ss.Name.String())
+	}
 	out.WriteString(" { ")
-	for i, f := range ss.Fields {
-		if i > 0 {
-			out.WriteString(", ")
+	hasBody := false
+	for _, e := range ss.Embeds {
+		if e != nil {
+			if hasBody {
+				out.WriteString(" ")
+			}
+			out.WriteString("embed " + e.String() + ";")
+			hasBody = true
 		}
-		out.WriteString(f.String())
+	}
+	if len(ss.Fields) > 0 {
+		if hasBody {
+			out.WriteString(" ")
+		}
+		var fieldStrs []string
+		for _, f := range ss.Fields {
+			if f != nil {
+				fieldStrs = append(fieldStrs, f.String())
+			}
+		}
+		out.WriteString(strings.Join(fieldStrs, ", "))
+		hasBody = true
 	}
 	for _, m := range ss.Methods {
-		out.WriteString(" ")
-		out.WriteString(m.String())
+		if m != nil {
+			if hasBody {
+				out.WriteString(" ")
+			}
+			out.WriteString(m.String())
+			hasBody = true
+		}
 	}
 	out.WriteString(" }")
 	return out.String()
@@ -291,15 +390,27 @@ type EnumStatement struct {
 func (es *EnumStatement) statementNode()       {}
 func (es *EnumStatement) TokenLiteral() string { return es.Token.Literal }
 func (es *EnumStatement) String() string {
+	if es == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("enum ")
-	out.WriteString(es.Name.String())
+	if es.Name != nil {
+		out.WriteString(es.Name.String())
+	}
 	out.WriteString(" { ")
-	for i, entry := range es.Entries {
-		if i > 0 {
+	wrote := false
+	for _, entry := range es.Entries {
+		if entry == nil {
+			continue
+		}
+		if wrote {
 			out.WriteString(", ")
 		}
-		out.WriteString(entry.Name.String())
+		wrote = true
+		if entry.Name != nil {
+			out.WriteString(entry.Name.String())
+		}
 		if entry.Value != nil {
 			out.WriteString(" = ")
 			out.WriteString(entry.Value.String())
@@ -317,6 +428,9 @@ type ExpressionStatement struct {
 func (es *ExpressionStatement) statementNode()       {}
 func (es *ExpressionStatement) TokenLiteral() string { return es.Token.Literal }
 func (es *ExpressionStatement) String() string {
+	if es == nil {
+		return ""
+	}
 	if es.Expression != nil {
 		return es.Expression.String()
 	}
@@ -331,9 +445,14 @@ type BlockStatement struct {
 func (bs *BlockStatement) statementNode()       {}
 func (bs *BlockStatement) TokenLiteral() string { return bs.Token.Literal }
 func (bs *BlockStatement) String() string {
+	if bs == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	for _, s := range bs.Statements {
-		out.WriteString(s.String())
+		if s != nil {
+			out.WriteString(s.String())
+		}
 	}
 	return out.String()
 }
@@ -347,6 +466,9 @@ type WhileStatement struct {
 func (ws *WhileStatement) statementNode()       {}
 func (ws *WhileStatement) TokenLiteral() string { return ws.Token.Literal }
 func (ws *WhileStatement) String() string {
+	if ws == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("while ")
 	if ws.Condition != nil {
@@ -384,7 +506,12 @@ type Identifier struct {
 
 func (i *Identifier) expressionNode()      {}
 func (i *Identifier) TokenLiteral() string { return i.Token.Literal }
-func (i *Identifier) String() string       { return i.Value }
+func (i *Identifier) String() string {
+	if i == nil {
+		return ""
+	}
+	return i.Value
+}
 
 type IntegerLiteral struct {
 	Token    token.Token
@@ -440,10 +567,15 @@ type PrefixExpression struct {
 func (pe *PrefixExpression) expressionNode()      {}
 func (pe *PrefixExpression) TokenLiteral() string { return pe.Token.Literal }
 func (pe *PrefixExpression) String() string {
+	if pe == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("(")
 	out.WriteString(pe.Operator)
-	out.WriteString(pe.Right.String())
+	if pe.Right != nil {
+		out.WriteString(pe.Right.String())
+	}
 	out.WriteString(")")
 	return out.String()
 }
@@ -458,11 +590,18 @@ type InfixExpression struct {
 func (oe *InfixExpression) expressionNode()      {}
 func (oe *InfixExpression) TokenLiteral() string { return oe.Token.Literal }
 func (oe *InfixExpression) String() string {
+	if oe == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("(")
-	out.WriteString(oe.Left.String())
+	if oe.Left != nil {
+		out.WriteString(oe.Left.String())
+	}
 	out.WriteString(" " + oe.Operator + " ")
-	out.WriteString(oe.Right.String())
+	if oe.Right != nil {
+		out.WriteString(oe.Right.String())
+	}
 	out.WriteString(")")
 	return out.String()
 }
@@ -477,13 +616,20 @@ type IfExpression struct {
 func (ie *IfExpression) expressionNode()      {}
 func (ie *IfExpression) TokenLiteral() string { return ie.Token.Literal }
 func (ie *IfExpression) String() string {
+	if ie == nil {
+		return ""
+	}
 	var out bytes.Buffer
-	out.WriteString("if")
-	out.WriteString(ie.Condition.String())
+	out.WriteString("if ")
+	if ie.Condition != nil {
+		out.WriteString(ie.Condition.String())
+	}
 	out.WriteString(" ")
-	out.WriteString(ie.Consequence.String())
+	if ie.Consequence != nil {
+		out.WriteString(ie.Consequence.String())
+	}
 	if ie.Alternative != nil {
-		out.WriteString("else ")
+		out.WriteString(" else ")
 		out.WriteString(ie.Alternative.String())
 	}
 	return out.String()
@@ -501,25 +647,41 @@ type FunctionLiteral struct {
 func (fl *FunctionLiteral) expressionNode()      {}
 func (fl *FunctionLiteral) TokenLiteral() string { return fl.Token.Literal }
 func (fl *FunctionLiteral) String() string {
+	if fl == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var params []string
 	for _, p := range fl.Parameters {
+		if p == nil {
+			continue
+		}
 		if fl.Defaults != nil {
-			if defVal, ok := fl.Defaults[p.Value]; ok {
+			if defVal, ok := fl.Defaults[p.Value]; ok && defVal != nil {
 				params = append(params, p.String()+" = "+defVal.String())
 				continue
 			}
 		}
 		params = append(params, p.String())
 	}
-	out.WriteString(fl.TokenLiteral())
+	if fl.IsAsync {
+		out.WriteString("async fn")
+	} else {
+		lit := fl.TokenLiteral()
+		if lit == "" {
+			lit = "fn"
+		}
+		out.WriteString(lit)
+	}
 	if fl.Name != "" {
 		out.WriteString(" " + fl.Name)
 	}
 	out.WriteString("(")
 	out.WriteString(strings.Join(params, ", "))
 	out.WriteString(") ")
-	out.WriteString(fl.Body.String())
+	if fl.Body != nil {
+		out.WriteString(fl.Body.String())
+	}
 	return out.String()
 }
 
@@ -532,12 +694,19 @@ type CallExpression struct {
 func (ce *CallExpression) expressionNode()      {}
 func (ce *CallExpression) TokenLiteral() string { return ce.Token.Literal }
 func (ce *CallExpression) String() string {
+	if ce == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var args []string
 	for _, a := range ce.Arguments {
-		args = append(args, a.String())
+		if a != nil {
+			args = append(args, a.String())
+		}
 	}
-	out.WriteString(ce.Function.String())
+	if ce.Function != nil {
+		out.WriteString(ce.Function.String())
+	}
 	out.WriteString("(")
 	out.WriteString(strings.Join(args, ", "))
 	out.WriteString(")")
@@ -552,10 +721,15 @@ type ArrayLiteral struct {
 func (al *ArrayLiteral) expressionNode()      {}
 func (al *ArrayLiteral) TokenLiteral() string { return al.Token.Literal }
 func (al *ArrayLiteral) String() string {
+	if al == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var elements []string
 	for _, el := range al.Elements {
-		elements = append(elements, el.String())
+		if el != nil {
+			elements = append(elements, el.String())
+		}
 	}
 	out.WriteString("[")
 	out.WriteString(strings.Join(elements, ", "))
@@ -571,10 +745,15 @@ type TupleLiteral struct {
 func (tl *TupleLiteral) expressionNode()      {}
 func (tl *TupleLiteral) TokenLiteral() string { return tl.Token.Literal }
 func (tl *TupleLiteral) String() string {
+	if tl == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var elements []string
 	for _, el := range tl.Elements {
-		elements = append(elements, el.String())
+		if el != nil {
+			elements = append(elements, el.String())
+		}
 	}
 	out.WriteString("(")
 	out.WriteString(strings.Join(elements, ", "))
@@ -599,10 +778,16 @@ type HashLiteral struct {
 func (hl *HashLiteral) expressionNode()      {}
 func (hl *HashLiteral) TokenLiteral() string { return hl.Token.Literal }
 func (hl *HashLiteral) String() string {
+	if hl == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var pairs []string
 	if len(hl.Entries) > 0 {
 		for _, entry := range hl.Entries {
+			if entry.Key == nil {
+				continue
+			}
 			if entry.Value == nil {
 				pairs = append(pairs, entry.Key.String())
 			} else {
@@ -611,6 +796,9 @@ func (hl *HashLiteral) String() string {
 		}
 	} else {
 		for key, value := range hl.Pairs {
+			if key == nil {
+				continue
+			}
 			if value == nil {
 				pairs = append(pairs, key.String())
 			} else {
@@ -632,6 +820,9 @@ type SpreadExpression struct {
 func (se *SpreadExpression) expressionNode()      {}
 func (se *SpreadExpression) TokenLiteral() string { return se.Token.Literal }
 func (se *SpreadExpression) String() string {
+	if se == nil {
+		return ""
+	}
 	if se.Value != nil {
 		return "..." + se.Value.String()
 	}
@@ -647,11 +838,18 @@ type IndexExpression struct {
 func (ie *IndexExpression) expressionNode()      {}
 func (ie *IndexExpression) TokenLiteral() string { return ie.Token.Literal }
 func (ie *IndexExpression) String() string {
+	if ie == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("(")
-	out.WriteString(ie.Left.String())
+	if ie.Left != nil {
+		out.WriteString(ie.Left.String())
+	}
 	out.WriteString("[")
-	out.WriteString(ie.Index.String())
+	if ie.Index != nil {
+		out.WriteString(ie.Index.String())
+	}
 	out.WriteString("])")
 	return out.String()
 }
@@ -667,9 +865,14 @@ type SliceExpression struct {
 func (se *SliceExpression) expressionNode()      {}
 func (se *SliceExpression) TokenLiteral() string { return se.Token.Literal }
 func (se *SliceExpression) String() string {
+	if se == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("(")
-	out.WriteString(se.Left.String())
+	if se.Left != nil {
+		out.WriteString(se.Left.String())
+	}
 	out.WriteString("[")
 	if se.Start != nil {
 		out.WriteString(se.Start.String())
@@ -695,7 +898,17 @@ type DotExpression struct {
 func (de *DotExpression) expressionNode()      {}
 func (de *DotExpression) TokenLiteral() string { return de.Token.Literal }
 func (de *DotExpression) String() string {
-	return de.Left.String() + "." + de.Field.String()
+	if de == nil {
+		return ""
+	}
+	var leftStr, fieldStr string
+	if de.Left != nil {
+		leftStr = de.Left.String()
+	}
+	if de.Field != nil {
+		fieldStr = de.Field.String()
+	}
+	return leftStr + "." + fieldStr
 }
 
 type MatchClause struct {
@@ -713,6 +926,9 @@ type MatchExpression struct {
 func (me *MatchExpression) expressionNode()      {}
 func (me *MatchExpression) TokenLiteral() string { return me.Token.Literal }
 func (me *MatchExpression) String() string {
+	if me == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("match ")
 	if me.Subject != nil {
@@ -720,11 +936,28 @@ func (me *MatchExpression) String() string {
 	}
 	out.WriteString(" { ")
 	for _, c := range me.Clauses {
-		if len(c.Values) == 0 {
-			out.WriteString("default => " + c.Body.String() + " ")
-		} else {
-			out.WriteString("case ... => " + c.Body.String() + " ")
+		if c == nil {
+			continue
 		}
+		if len(c.Values) == 0 {
+			out.WriteString("default => ")
+		} else {
+			var vals []string
+			for _, v := range c.Values {
+				if v != nil {
+					vals = append(vals, v.String())
+				}
+			}
+			out.WriteString("case " + strings.Join(vals, ", "))
+			if c.Guard != nil {
+				out.WriteString(" if " + c.Guard.String())
+			}
+			out.WriteString(" => ")
+		}
+		if c.Body != nil {
+			out.WriteString(c.Body.String())
+		}
+		out.WriteString(" ")
 	}
 	out.WriteString("}")
 	return out.String()
@@ -738,6 +971,9 @@ type SpawnExpression struct {
 func (se *SpawnExpression) expressionNode()      {}
 func (se *SpawnExpression) TokenLiteral() string { return se.Token.Literal }
 func (se *SpawnExpression) String() string {
+	if se == nil {
+		return ""
+	}
 	if se.Call != nil {
 		return "spawn " + se.Call.String()
 	}
@@ -754,6 +990,9 @@ type ActorExpression struct {
 func (ae *ActorExpression) expressionNode()      {}
 func (ae *ActorExpression) TokenLiteral() string { return ae.Token.Literal }
 func (ae *ActorExpression) String() string {
+	if ae == nil {
+		return ""
+	}
 	if ae.Handler != nil {
 		if ae.InitialState != nil {
 			return "actor(" + ae.Handler.String() + ", " + ae.InitialState.String() + ")"
@@ -771,6 +1010,9 @@ type TryExpression struct {
 func (te *TryExpression) expressionNode()      {}
 func (te *TryExpression) TokenLiteral() string { return te.Token.Literal }
 func (te *TryExpression) String() string {
+	if te == nil {
+		return ""
+	}
 	if te.Value != nil {
 		return te.Value.String() + "?"
 	}
@@ -786,7 +1028,17 @@ type PipeExpression struct {
 func (pe *PipeExpression) expressionNode()      {}
 func (pe *PipeExpression) TokenLiteral() string { return pe.Token.Literal }
 func (pe *PipeExpression) String() string {
-	return "(" + pe.Left.String() + " |> " + pe.Right.String() + ")"
+	if pe == nil {
+		return ""
+	}
+	var leftStr, rightStr string
+	if pe.Left != nil {
+		leftStr = pe.Left.String()
+	}
+	if pe.Right != nil {
+		rightStr = pe.Right.String()
+	}
+	return "(" + leftStr + " |> " + rightStr + ")"
 }
 
 type ArrayPattern struct {
@@ -797,10 +1049,15 @@ type ArrayPattern struct {
 func (ap *ArrayPattern) expressionNode()      {}
 func (ap *ArrayPattern) TokenLiteral() string { return ap.Token.Literal }
 func (ap *ArrayPattern) String() string {
+	if ap == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var elements []string
 	for _, el := range ap.Elements {
-		elements = append(elements, el.String())
+		if el != nil {
+			elements = append(elements, el.String())
+		}
 	}
 	out.WriteString("[")
 	out.WriteString(strings.Join(elements, ", "))
@@ -816,6 +1073,9 @@ type RestPattern struct {
 func (rp *RestPattern) expressionNode()      {}
 func (rp *RestPattern) TokenLiteral() string { return rp.Token.Literal }
 func (rp *RestPattern) String() string {
+	if rp == nil {
+		return ""
+	}
 	if rp.Target != nil {
 		return "..." + rp.Target.String()
 	}
@@ -830,10 +1090,15 @@ type HashPattern struct {
 func (hp *HashPattern) expressionNode()      {}
 func (hp *HashPattern) TokenLiteral() string { return hp.Token.Literal }
 func (hp *HashPattern) String() string {
+	if hp == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var keys []string
 	for _, k := range hp.Keys {
-		keys = append(keys, k.String())
+		if k != nil {
+			keys = append(keys, k.String())
+		}
 	}
 	out.WriteString("{ ")
 	out.WriteString(strings.Join(keys, ", "))
@@ -849,10 +1114,15 @@ type TuplePattern struct {
 func (tp *TuplePattern) expressionNode()      {}
 func (tp *TuplePattern) TokenLiteral() string { return tp.Token.Literal }
 func (tp *TuplePattern) String() string {
+	if tp == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var elements []string
 	for _, el := range tp.Elements {
-		elements = append(elements, el.String())
+		if el != nil {
+			elements = append(elements, el.String())
+		}
 	}
 	out.WriteString("(")
 	out.WriteString(strings.Join(elements, ", "))
@@ -871,6 +1141,9 @@ type AwaitExpression struct {
 func (ae *AwaitExpression) expressionNode()      {}
 func (ae *AwaitExpression) TokenLiteral() string { return ae.Token.Literal }
 func (ae *AwaitExpression) String() string {
+	if ae == nil {
+		return ""
+	}
 	if ae.Value != nil {
 		return "await " + ae.Value.String()
 	}
@@ -885,6 +1158,9 @@ type YieldExpression struct {
 func (ye *YieldExpression) expressionNode()      {}
 func (ye *YieldExpression) TokenLiteral() string { return ye.Token.Literal }
 func (ye *YieldExpression) String() string {
+	if ye == nil {
+		return ""
+	}
 	if ye.Value != nil {
 		return "yield " + ye.Value.String()
 	}
@@ -900,6 +1176,9 @@ type ComptimeExpression struct {
 func (ce *ComptimeExpression) expressionNode()      {}
 func (ce *ComptimeExpression) TokenLiteral() string { return ce.Token.Literal }
 func (ce *ComptimeExpression) String() string {
+	if ce == nil {
+		return ""
+	}
 	if ce.Body != nil {
 		return "comptime " + ce.Body.String()
 	}
@@ -921,7 +1200,20 @@ type TernaryExpression struct {
 func (te *TernaryExpression) expressionNode()      {}
 func (te *TernaryExpression) TokenLiteral() string { return te.Token.Literal }
 func (te *TernaryExpression) String() string {
-	return fmt.Sprintf("(%s ? %s : %s)", te.Condition.String(), te.Consequence.String(), te.Alternative.String())
+	if te == nil {
+		return ""
+	}
+	var condStr, consStr, altStr string
+	if te.Condition != nil {
+		condStr = te.Condition.String()
+	}
+	if te.Consequence != nil {
+		consStr = te.Consequence.String()
+	}
+	if te.Alternative != nil {
+		altStr = te.Alternative.String()
+	}
+	return fmt.Sprintf("(%s ? %s : %s)", condStr, consStr, altStr)
 }
 
 type NullCoalesceExpression struct {
@@ -933,7 +1225,17 @@ type NullCoalesceExpression struct {
 func (nce *NullCoalesceExpression) expressionNode()      {}
 func (nce *NullCoalesceExpression) TokenLiteral() string { return nce.Token.Literal }
 func (nce *NullCoalesceExpression) String() string {
-	return fmt.Sprintf("(%s ?? %s)", nce.Left.String(), nce.Right.String())
+	if nce == nil {
+		return ""
+	}
+	var leftStr, rightStr string
+	if nce.Left != nil {
+		leftStr = nce.Left.String()
+	}
+	if nce.Right != nil {
+		rightStr = nce.Right.String()
+	}
+	return fmt.Sprintf("(%s ?? %s)", leftStr, rightStr)
 }
 
 type OptionalDotExpression struct {
@@ -945,7 +1247,17 @@ type OptionalDotExpression struct {
 func (ode *OptionalDotExpression) expressionNode()      {}
 func (ode *OptionalDotExpression) TokenLiteral() string { return ode.Token.Literal }
 func (ode *OptionalDotExpression) String() string {
-	return ode.Left.String() + "?." + ode.Field.String()
+	if ode == nil {
+		return ""
+	}
+	var leftStr, fieldStr string
+	if ode.Left != nil {
+		leftStr = ode.Left.String()
+	}
+	if ode.Field != nil {
+		fieldStr = ode.Field.String()
+	}
+	return leftStr + "?." + fieldStr
 }
 
 type OptionalIndexExpression struct {
@@ -957,7 +1269,17 @@ type OptionalIndexExpression struct {
 func (oie *OptionalIndexExpression) expressionNode()      {}
 func (oie *OptionalIndexExpression) TokenLiteral() string { return oie.Token.Literal }
 func (oie *OptionalIndexExpression) String() string {
-	return oie.Left.String() + "?." + "[" + oie.Index.String() + "]"
+	if oie == nil {
+		return ""
+	}
+	var leftStr, idxStr string
+	if oie.Left != nil {
+		leftStr = oie.Left.String()
+	}
+	if oie.Index != nil {
+		idxStr = oie.Index.String()
+	}
+	return leftStr + "?." + "[" + idxStr + "]"
 }
 
 type OptionalCallExpression struct {
@@ -969,12 +1291,19 @@ type OptionalCallExpression struct {
 func (oce *OptionalCallExpression) expressionNode()      {}
 func (oce *OptionalCallExpression) TokenLiteral() string { return oce.Token.Literal }
 func (oce *OptionalCallExpression) String() string {
+	if oce == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	var args []string
 	for _, a := range oce.Arguments {
-		args = append(args, a.String())
+		if a != nil {
+			args = append(args, a.String())
+		}
 	}
-	out.WriteString(oce.Function.String())
+	if oce.Function != nil {
+		out.WriteString(oce.Function.String())
+	}
 	out.WriteString("?.(")
 	out.WriteString(strings.Join(args, ", "))
 	out.WriteString(")")
@@ -989,10 +1318,24 @@ type InterpolatedStringLiteral struct {
 func (isl *InterpolatedStringLiteral) expressionNode()      {}
 func (isl *InterpolatedStringLiteral) TokenLiteral() string { return isl.Token.Literal }
 func (isl *InterpolatedStringLiteral) String() string {
+	if isl == nil {
+		return ""
+	}
 	var out bytes.Buffer
 	out.WriteString("f\"")
 	for _, p := range isl.Parts {
-		out.WriteString(p.String())
+		if p == nil {
+			continue
+		}
+		if sl, ok := p.(*StringLiteral); ok {
+			esc := strings.ReplaceAll(sl.Value, "{", "{{")
+			esc = strings.ReplaceAll(esc, "}", "}}")
+			out.WriteString(esc)
+		} else {
+			out.WriteString("{")
+			out.WriteString(p.String())
+			out.WriteString("}")
+		}
 	}
 	out.WriteString("\"")
 	return out.String()

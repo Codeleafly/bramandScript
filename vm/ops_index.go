@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"bramandscript/object"
 )
@@ -21,6 +22,10 @@ func (vm *VM) buildArray(startIndex, endIndex int) object.Object {
 		if sw, ok := val.(*object.SpreadWrapper); ok {
 			switch inner := sw.Value.(type) {
 			case *object.Array:
+				inner.Mu.RLock()
+				elements = append(elements, inner.Elements...)
+				inner.Mu.RUnlock()
+			case *object.Tuple:
 				elements = append(elements, inner.Elements...)
 			case *object.String:
 				for _, r := range inner.Value {
@@ -46,7 +51,9 @@ func (vm *VM) buildTuple(startIndex, endIndex int) object.Object {
 		if sw, ok := val.(*object.SpreadWrapper); ok {
 			switch inner := sw.Value.(type) {
 			case *object.Array:
+				inner.Mu.RLock()
 				elements = append(elements, inner.Elements...)
+				inner.Mu.RUnlock()
 			case *object.Tuple:
 				elements = append(elements, inner.Elements...)
 			default:
@@ -99,16 +106,25 @@ func (vm *VM) buildHash(startIndex, endIndex int) (object.Object, error) {
 }
 
 func (vm *VM) executeStringIndex(str, index object.Object) error {
-	strObject := str.(*object.String)
-	runes := []rune(strObject.Value)
+	s := str.(*object.String).Value
 	i := index.(*object.Integer).Value
-	max := int64(len(runes) - 1)
 
-	if i < 0 || i > max {
-		return vm.push(Null)
+	if i < 0 {
+		runeCount := int64(utf8.RuneCountInString(s))
+		i = runeCount + i
+		if i < 0 || i >= runeCount {
+			return vm.push(Null)
+		}
 	}
 
-	return vm.push(&object.String{Value: string(runes[i])})
+	var cur int64
+	for _, r := range s {
+		if cur == i {
+			return vm.push(&object.String{Value: string(r)})
+		}
+		cur++
+	}
+	return vm.push(Null)
 }
 
 func (vm *VM) executeHashIndex(hash, index object.Object) error {
@@ -280,9 +296,11 @@ func (vm *VM) executeArrayIndex(array, index object.Object) error {
 	arrayObject.Mu.RLock()
 	defer arrayObject.Mu.RUnlock()
 	i := index.(*object.Integer).Value
-	max := int64(len(arrayObject.Elements) - 1)
-
-	if i < 0 || i > max {
+	length := int64(len(arrayObject.Elements))
+	if i < 0 {
+		i = length + i
+	}
+	if i < 0 || i >= length {
 		return vm.push(Null)
 	}
 
@@ -294,9 +312,11 @@ func (vm *VM) executeBytesIndex(bytesObj, index object.Object) error {
 	b.Mu.RLock()
 	defer b.Mu.RUnlock()
 	i := index.(*object.Integer).Value
-	max := int64(len(b.Value) - 1)
-
-	if i < 0 || i > max {
+	length := int64(len(b.Value))
+	if i < 0 {
+		i = length + i
+	}
+	if i < 0 || i >= length {
 		return vm.push(Null)
 	}
 
@@ -401,11 +421,14 @@ func (vm *VM) executeIndexExpression(left, index object.Object) error {
 		if prop == "length" || prop == "len" {
 			switch l := left.(type) {
 			case *object.Array:
-				return vm.push(&object.Integer{Value: int64(len(l.Elements))})
+				l.Mu.RLock()
+				n := int64(len(l.Elements))
+				l.Mu.RUnlock()
+				return vm.push(&object.Integer{Value: n})
 			case *object.Tuple:
 				return vm.push(&object.Integer{Value: int64(len(l.Elements))})
 			case *object.String:
-				return vm.push(&object.Integer{Value: int64(len([]rune(l.Value)))})
+				return vm.push(&object.Integer{Value: int64(utf8.RuneCountInString(l.Value))})
 			case *object.Bytes:
 				l.Mu.RLock()
 				defer l.Mu.RUnlock()
@@ -497,35 +520,61 @@ func (vm *VM) executeResultMethod(left, index object.Object) (bool, error) {
 			},
 		})
 	case "map":
+		callMap := func(v *VM, args ...object.Object) object.Object {
+			if len(args) != 1 {
+				return &object.Error{Message: "map expects 1 argument (callable)"}
+			}
+			if !res.IsOk {
+				return res
+			}
+			var mapped object.Object
+			var err error
+			if v != nil {
+				mapped, err = v.ExecuteCallable(args[0], res.Value)
+			} else {
+				mapped, err = ExecuteCallable(args[0], res.Value)
+			}
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return object.NewOk(mapped)
+		}
 		return true, vm.push(&object.Builtin{
 			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: "map expects 1 argument (callable)"}
-				}
-				if !res.IsOk {
-					return res
-				}
-				mapped, err := ExecuteCallable(args[0], res.Value)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return object.NewOk(mapped)
+				return callMap(GetActiveVM(), args...)
+			},
+			FnVM: func(vmCtx any, args ...object.Object) object.Object {
+				v, _ := vmCtx.(*VM)
+				return callMap(v, args...)
 			},
 		})
-	case "flat_map":
+	case "flat_map", "and_then":
+		callFlatMap := func(v *VM, args ...object.Object) object.Object {
+			if len(args) != 1 {
+				return &object.Error{Message: prop.Value + " expects 1 argument (callable)"}
+			}
+			if !res.IsOk {
+				return res
+			}
+			var mapped object.Object
+			var err error
+			if v != nil {
+				mapped, err = v.ExecuteCallable(args[0], res.Value)
+			} else {
+				mapped, err = ExecuteCallable(args[0], res.Value)
+			}
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return mapped
+		}
 		return true, vm.push(&object.Builtin{
 			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: "flat_map expects 1 argument (callable)"}
-				}
-				if !res.IsOk {
-					return res
-				}
-				mapped, err := ExecuteCallable(args[0], res.Value)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return mapped
+				return callFlatMap(GetActiveVM(), args...)
+			},
+			FnVM: func(vmCtx any, args ...object.Object) object.Object {
+				v, _ := vmCtx.(*VM)
+				return callFlatMap(v, args...)
 			},
 		})
 	}
@@ -577,35 +626,61 @@ func (vm *VM) executeOptionMethod(left, index object.Object) (bool, error) {
 			},
 		})
 	case "map":
+		callMap := func(v *VM, args ...object.Object) object.Object {
+			if len(args) != 1 {
+				return &object.Error{Message: "map expects 1 argument (callable)"}
+			}
+			if !opt.HasValue {
+				return opt
+			}
+			var mapped object.Object
+			var err error
+			if v != nil {
+				mapped, err = v.ExecuteCallable(args[0], opt.Value)
+			} else {
+				mapped, err = ExecuteCallable(args[0], opt.Value)
+			}
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return object.NewSome(mapped)
+		}
 		return true, vm.push(&object.Builtin{
 			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: "map expects 1 argument (callable)"}
-				}
-				if !opt.HasValue {
-					return opt
-				}
-				mapped, err := ExecuteCallable(args[0], opt.Value)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return object.NewSome(mapped)
+				return callMap(GetActiveVM(), args...)
+			},
+			FnVM: func(vmCtx any, args ...object.Object) object.Object {
+				v, _ := vmCtx.(*VM)
+				return callMap(v, args...)
 			},
 		})
-	case "flat_map":
+	case "flat_map", "and_then":
+		callFlatMap := func(v *VM, args ...object.Object) object.Object {
+			if len(args) != 1 {
+				return &object.Error{Message: prop.Value + " expects 1 argument (callable)"}
+			}
+			if !opt.HasValue {
+				return opt
+			}
+			var mapped object.Object
+			var err error
+			if v != nil {
+				mapped, err = v.ExecuteCallable(args[0], opt.Value)
+			} else {
+				mapped, err = ExecuteCallable(args[0], opt.Value)
+			}
+			if err != nil {
+				return &object.Error{Message: err.Error()}
+			}
+			return mapped
+		}
 		return true, vm.push(&object.Builtin{
 			Fn: func(args ...object.Object) object.Object {
-				if len(args) != 1 {
-					return &object.Error{Message: "flat_map expects 1 argument (callable)"}
-				}
-				if !opt.HasValue {
-					return opt
-				}
-				mapped, err := ExecuteCallable(args[0], opt.Value)
-				if err != nil {
-					return &object.Error{Message: err.Error()}
-				}
-				return mapped
+				return callFlatMap(GetActiveVM(), args...)
+			},
+			FnVM: func(vmCtx any, args ...object.Object) object.Object {
+				v, _ := vmCtx.(*VM)
+				return callFlatMap(v, args...)
 			},
 		})
 	}
@@ -682,7 +757,7 @@ func (vm *VM) executeBytesMethod(left, index object.Object) (bool, error) {
 				}
 				b.Mu.RLock()
 				defer b.Mu.RUnlock()
-				if offset.Value < 0 || offset.Value+2 > int64(len(b.Value)) {
+				if offset.Value < 0 || int64(len(b.Value)) < 2 || offset.Value > int64(len(b.Value))-2 {
 					return &object.Error{Message: fmt.Sprintf("read_u16 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				var val uint16
@@ -716,7 +791,7 @@ func (vm *VM) executeBytesMethod(left, index object.Object) (bool, error) {
 				}
 				b.Mu.Lock()
 				defer b.Mu.Unlock()
-				if offset.Value < 0 || offset.Value+2 > int64(len(b.Value)) {
+				if offset.Value < 0 || int64(len(b.Value)) < 2 || offset.Value > int64(len(b.Value))-2 {
 					return &object.Error{Message: fmt.Sprintf("write_u16 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				if endian == "le" {
@@ -745,7 +820,7 @@ func (vm *VM) executeBytesMethod(left, index object.Object) (bool, error) {
 				}
 				b.Mu.RLock()
 				defer b.Mu.RUnlock()
-				if offset.Value < 0 || offset.Value+4 > int64(len(b.Value)) {
+				if offset.Value < 0 || int64(len(b.Value)) < 4 || offset.Value > int64(len(b.Value))-4 {
 					return &object.Error{Message: fmt.Sprintf("read_u32 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				var val uint32
@@ -779,7 +854,7 @@ func (vm *VM) executeBytesMethod(left, index object.Object) (bool, error) {
 				}
 				b.Mu.Lock()
 				defer b.Mu.Unlock()
-				if offset.Value < 0 || offset.Value+4 > int64(len(b.Value)) {
+				if offset.Value < 0 || int64(len(b.Value)) < 4 || offset.Value > int64(len(b.Value))-4 {
 					return &object.Error{Message: fmt.Sprintf("write_u32 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				if endian == "le" {
@@ -808,7 +883,7 @@ func (vm *VM) executeBytesMethod(left, index object.Object) (bool, error) {
 				}
 				b.Mu.RLock()
 				defer b.Mu.RUnlock()
-				if offset.Value < 0 || offset.Value+8 > int64(len(b.Value)) {
+				if offset.Value < 0 || int64(len(b.Value)) < 8 || offset.Value > int64(len(b.Value))-8 {
 					return &object.Error{Message: fmt.Sprintf("read_u64 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				var val uint64
@@ -842,7 +917,7 @@ func (vm *VM) executeBytesMethod(left, index object.Object) (bool, error) {
 				}
 				b.Mu.Lock()
 				defer b.Mu.Unlock()
-				if offset.Value < 0 || offset.Value+8 > int64(len(b.Value)) {
+				if offset.Value < 0 || int64(len(b.Value)) < 8 || offset.Value > int64(len(b.Value))-8 {
 					return &object.Error{Message: fmt.Sprintf("write_u64 offset %d out of bounds (length %d)", offset.Value, len(b.Value))}
 				}
 				if endian == "le" {

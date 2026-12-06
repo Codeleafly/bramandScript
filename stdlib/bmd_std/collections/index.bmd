@@ -135,6 +135,9 @@ let zip = fn(arr1, arr2) {
 };
 
 let take = fn(arr, n) {
+    if arr == null || n == null || n <= 0 {
+        return [];
+    }
     let out = [];
     let limit = n;
     if limit > len(arr) {
@@ -149,8 +152,15 @@ let take = fn(arr, n) {
 };
 
 let drop = fn(arr, n) {
+    if arr == null {
+        return [];
+    }
+    let start = n;
+    if start == null || start < 0 {
+        start = 0;
+    }
     let out = [];
-    let i = n;
+    let i = start;
     while i < len(arr) {
         push(out, arr[i]);
         i = i + 1;

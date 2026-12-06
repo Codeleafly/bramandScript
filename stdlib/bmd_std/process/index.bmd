@@ -23,7 +23,6 @@ let spawn_process = fn(cmd, args = [], opts = {}) {
     return ChildProcess(raw);
 };
 
-let spawn = spawn_process;
 let spawn_proc = spawn_process;
 
 let exec = fn(cmd, opts = {}) {

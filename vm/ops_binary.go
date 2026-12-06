@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"strings"
 
 	"bramandscript/code"
 	"bramandscript/object"
 )
+
+const maxBigIntShiftBits = 1000000
 
 func (vm *VM) executeBinaryOperation(op code.Opcode) error {
 	if vm.sp < 2 {
@@ -25,12 +28,17 @@ func (vm *VM) executeBinaryOperation(op code.Opcode) error {
 	case (leftType == object.INTEGER_OBJ || leftType == object.FLOAT_OBJ) &&
 		(rightType == object.INTEGER_OBJ || rightType == object.FLOAT_OBJ):
 		return vm.executeBinaryFloatOperation(op, left, right)
+	case leftType == object.STRING_OBJ:
+		if op == code.OpAdd {
+			return vm.executeStringConcatenation(left, right)
+		}
+		return fmt.Errorf("unsupported operator %d for strings", op)
 	case leftType == object.BYTES_OBJ || rightType == object.BYTES_OBJ:
 		if op == code.OpAdd {
 			return vm.executeBytesConcatenation(left, right)
 		}
 		return fmt.Errorf("unsupported operator %d for bytes", op)
-	case leftType == object.STRING_OBJ || rightType == object.STRING_OBJ:
+	case rightType == object.STRING_OBJ:
 		if op == code.OpAdd {
 			return vm.executeStringConcatenation(left, right)
 		}
@@ -256,20 +264,35 @@ func (vm *VM) executeBinaryIntegerOperation(op code.Opcode, left, right object.O
 	case code.OpBitXor:
 		result = leftVal ^ rightVal
 	case code.OpShiftLeft:
-		if rightVal < 0 {
-			return fmt.Errorf("shift count out of range: %d", rightVal)
+		if rightVal < 0 || rightVal > maxBigIntShiftBits {
+			return fmt.Errorf("shift count out of range: %d (must be 0..%d)", rightVal, maxBigIntShiftBits)
 		}
-		if rightVal >= 64 || (leftVal != 0 && (leftVal > (math.MaxInt64>>uint(rightVal)) || leftVal < (math.MinInt64>>uint(rightVal)))) {
+		if leftVal == 0 {
+			result = 0
+			break
+		}
+		if rightVal >= 64 || leftVal > (math.MaxInt64>>uint(rightVal)) || leftVal < (math.MinInt64>>uint(rightVal)) {
 			b := new(big.Int).Lsh(big.NewInt(leftVal), uint(rightVal))
+			if b.IsInt64() {
+				return vm.push(&object.Integer{Value: b.Int64()})
+			}
 			return vm.push(&object.BigInt{Value: b})
 		}
 		result = leftVal << uint(rightVal)
 
 	case code.OpShiftRight:
-		if rightVal < 0 || rightVal >= 64 {
-			return fmt.Errorf("shift count out of range: %d", rightVal)
+		if rightVal < 0 || rightVal > maxBigIntShiftBits {
+			return fmt.Errorf("shift count out of range: %d (must be 0..%d)", rightVal, maxBigIntShiftBits)
 		}
-		result = leftVal >> uint(rightVal)
+		if rightVal >= 64 {
+			if leftVal < 0 {
+				result = -1
+			} else {
+				result = 0
+			}
+		} else {
+			result = leftVal >> uint(rightVal)
+		}
 	default:
 		return fmt.Errorf("unknown integer operator: %d", op)
 	}
@@ -323,12 +346,26 @@ func (vm *VM) executeBinaryFloatOperation(op code.Opcode, left, right object.Obj
 func toBigInt(obj object.Object) (*big.Int, bool) {
 	switch o := obj.(type) {
 	case *object.BigInt:
+		if o.Value == nil {
+			return nil, false
+		}
 		return new(big.Int).Set(o.Value), true
 	case *object.Integer:
 		return big.NewInt(o.Value), true
 	case *object.String:
+		s := strings.TrimSpace(o.Value)
+		base := 10
+		clean := s
+		if strings.HasPrefix(clean, "+") || strings.HasPrefix(clean, "-") {
+			clean = clean[1:]
+		}
+		if strings.HasPrefix(clean, "0x") || strings.HasPrefix(clean, "0X") ||
+			strings.HasPrefix(clean, "0b") || strings.HasPrefix(clean, "0B") ||
+			strings.HasPrefix(clean, "0o") || strings.HasPrefix(clean, "0O") {
+			base = 0
+		}
 		bi := new(big.Int)
-		if _, ok := bi.SetString(o.Value, 0); ok {
+		if _, ok := bi.SetString(s, base); ok {
 			return bi, true
 		}
 		return nil, false
@@ -340,16 +377,25 @@ func toBigInt(obj object.Object) (*big.Int, bool) {
 func toBigFloat(obj object.Object) (*big.Float, bool) {
 	switch o := obj.(type) {
 	case *object.BigFloat:
+		if o.Value == nil {
+			return nil, false
+		}
 		return new(big.Float).Set(o.Value), true
 	case *object.BigInt:
+		if o.Value == nil {
+			return nil, false
+		}
 		return new(big.Float).SetInt(o.Value), true
 	case *object.Integer:
 		return new(big.Float).SetInt64(o.Value), true
 	case *object.Float:
+		if math.IsNaN(o.Value) {
+			return nil, false
+		}
 		return new(big.Float).SetFloat64(o.Value), true
 	case *object.String:
 		bf := new(big.Float)
-		if _, ok := bf.SetString(o.Value); ok {
+		if _, ok := bf.SetString(strings.TrimSpace(o.Value)); ok {
 			return bf, true
 		}
 		return nil, false
@@ -398,13 +444,13 @@ func (vm *VM) executeBinaryBigIntOperation(op code.Opcode, left, right object.Ob
 	case code.OpBitXor:
 		result.Xor(leftVal, rightVal)
 	case code.OpShiftLeft:
-		if !rightVal.IsInt64() || rightVal.Int64() < 0 {
-			return fmt.Errorf("invalid shift count: %s", rightVal.String())
+		if !rightVal.IsInt64() || rightVal.Int64() < 0 || rightVal.Int64() > maxBigIntShiftBits {
+			return fmt.Errorf("invalid shift count: %s (must be 0..%d)", rightVal.String(), maxBigIntShiftBits)
 		}
 		result.Lsh(leftVal, uint(rightVal.Int64()))
 	case code.OpShiftRight:
-		if !rightVal.IsInt64() || rightVal.Int64() < 0 {
-			return fmt.Errorf("invalid shift count: %s", rightVal.String())
+		if !rightVal.IsInt64() || rightVal.Int64() < 0 || rightVal.Int64() > maxBigIntShiftBits {
+			return fmt.Errorf("invalid shift count: %s (must be 0..%d)", rightVal.String(), maxBigIntShiftBits)
 		}
 		result.Rsh(leftVal, uint(rightVal.Int64()))
 	default:
@@ -417,24 +463,48 @@ func (vm *VM) executeBinaryBigIntOperation(op code.Opcode, left, right object.Ob
 	return vm.push(&object.BigInt{Value: result})
 }
 
-func (vm *VM) executeBinaryBigFloatOperation(op code.Opcode, left, right object.Object) error {
+func (vm *VM) executeBinaryBigFloatOperation(op code.Opcode, left, right object.Object) (err error) {
+	if lf, ok := left.(*object.Float); ok && math.IsNaN(lf.Value) {
+		return fmt.Errorf("cannot perform BigFloat operation with NaN")
+	}
+	if rf, ok := right.(*object.Float); ok && math.IsNaN(rf.Value) {
+		return fmt.Errorf("cannot perform BigFloat operation with NaN")
+	}
 	leftVal, ok1 := toBigFloat(left)
 	rightVal, ok2 := toBigFloat(right)
 	if !ok1 || !ok2 {
 		return fmt.Errorf("type mismatch: %s and %s for BigFloat operation", left.Type(), right.Type())
 	}
 
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid BigFloat arithmetic: %v", r)
+		}
+	}()
+
 	result := new(big.Float)
 	switch op {
 	case code.OpAdd:
+		if leftVal.IsInf() && rightVal.IsInf() && leftVal.Sign() != rightVal.Sign() {
+			return fmt.Errorf("indeterminate Inf + (-Inf) in BigFloat")
+		}
 		result.Add(leftVal, rightVal)
 	case code.OpSub:
+		if leftVal.IsInf() && rightVal.IsInf() && leftVal.Sign() == rightVal.Sign() {
+			return fmt.Errorf("indeterminate Inf - Inf in BigFloat")
+		}
 		result.Sub(leftVal, rightVal)
 	case code.OpMul:
+		if (leftVal.IsInf() && rightVal.Sign() == 0) || (rightVal.IsInf() && leftVal.Sign() == 0) {
+			return fmt.Errorf("indeterminate Inf * 0 in BigFloat")
+		}
 		result.Mul(leftVal, rightVal)
 	case code.OpDiv:
 		if rightVal.Sign() == 0 {
 			return fmt.Errorf("division by zero")
+		}
+		if leftVal.IsInf() && rightVal.IsInf() {
+			return fmt.Errorf("indeterminate Inf / Inf in BigFloat")
 		}
 		result.Quo(leftVal, rightVal)
 	default:
@@ -483,9 +553,25 @@ func (vm *VM) executeStringConcatenation(left, right object.Object) error {
 func (vm *VM) executeArrayConcatenation(left, right object.Object) error {
 	leftArr := left.(*object.Array)
 	rightArr := right.(*object.Array)
-	elements := make([]object.Object, len(leftArr.Elements)+len(rightArr.Elements))
-	copy(elements, leftArr.Elements)
-	copy(elements[len(leftArr.Elements):], rightArr.Elements)
+
+	leftArr.Mu.RLock()
+	leftElems := make([]object.Object, len(leftArr.Elements))
+	copy(leftElems, leftArr.Elements)
+	leftArr.Mu.RUnlock()
+
+	var rightElems []object.Object
+	if leftArr == rightArr {
+		rightElems = leftElems
+	} else {
+		rightArr.Mu.RLock()
+		rightElems = make([]object.Object, len(rightArr.Elements))
+		copy(rightElems, rightArr.Elements)
+		rightArr.Mu.RUnlock()
+	}
+
+	elements := make([]object.Object, len(leftElems)+len(rightElems))
+	copy(elements, leftElems)
+	copy(elements[len(leftElems):], rightElems)
 	return vm.push(&object.Array{Elements: elements})
 }
 
@@ -627,12 +713,39 @@ func (vm *VM) executeBigIntComparison(op code.Opcode, left, right object.Object)
 	}
 }
 
-func (vm *VM) executeBigFloatComparison(op code.Opcode, left, right object.Object) error {
+func (vm *VM) executeBigFloatComparison(op code.Opcode, left, right object.Object) (err error) {
+	if lf, ok := left.(*object.Float); ok && math.IsNaN(lf.Value) {
+		switch op {
+		case code.OpNotEqual:
+			return vm.push(True)
+		case code.OpEqual, code.OpGreaterThan, code.OpGreaterThanEqual:
+			return vm.push(False)
+		default:
+			return fmt.Errorf("unknown comparison operator: %d", op)
+		}
+	}
+	if rf, ok := right.(*object.Float); ok && math.IsNaN(rf.Value) {
+		switch op {
+		case code.OpNotEqual:
+			return vm.push(True)
+		case code.OpEqual, code.OpGreaterThan, code.OpGreaterThanEqual:
+			return vm.push(False)
+		default:
+			return fmt.Errorf("unknown comparison operator: %d", op)
+		}
+	}
+
 	leftVal, ok1 := toBigFloat(left)
 	rightVal, ok2 := toBigFloat(right)
 	if !ok1 || !ok2 {
 		return fmt.Errorf("type mismatch: cannot compare %s with %s", left.Type(), right.Type())
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid BigFloat comparison: %v", r)
+		}
+	}()
 
 	cmp := leftVal.Cmp(rightVal)
 	switch op {

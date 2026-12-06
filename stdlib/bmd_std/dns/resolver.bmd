@@ -4,32 +4,74 @@
 import "std/dns/packet" as packet;
 import "std/net" as net;
 
-// In-memory DNS cache mapping "domain:qtype" -> { "records": [...], "expires_at": float, "ttl": int }
+// In-memory DNS cache mapping "domain:qtype" -> { "records": [...], "full_records": [...], "expires_at": float, "ttl": int }
 let CACHE = {};
+let cache_mu = mutex();
 
 // Clears all in-memory cached DNS records.
 let clear_cache = fn() {
+    cache_mu.lock();
     CACHE = {};
+    cache_mu.unlock();
     return true;
 };
 
-// Returns a reference to the active in-memory DNS cache.
+// Returns a snapshot copy of the active in-memory DNS cache.
 let get_cache = fn() {
-    return CACHE;
+    cache_mu.lock();
+    let copy = {};
+    let ks = keys(CACHE);
+    let i = 0;
+    while (i < len(ks)) {
+        copy[ks[i]] = CACHE[ks[i]];
+        i = i + 1;
+    }
+    cache_mu.unlock();
+    return copy;
 };
 
 // Manually sets a cached record entry with an explicit TTL in seconds.
 let set_cache = fn(domain, qtype, records, ttl_seconds = 300) {
     let dom = to_lower(trim(str(domain)));
-    let cache_key = dom + ":" + str(qtype);
-    let expires_at = time_now() + float(ttl_seconds);
+    let qt = int(qtype);
+    let ttl_i = int(ttl_seconds);
+    let cache_key = dom + ":" + str(qt);
+    let expires_at = time_now() + float(ttl_i);
+
+    let data_list = [];
+    let full_list = [];
+    if (records != null) {
+        let i = 0;
+        while (i < len(records)) {
+            let item = records[i];
+            if (type(item) == "HASH" && item["data"] != null) {
+                push(full_list, item);
+                push(data_list, item["data"]);
+            } else {
+                push(data_list, item);
+                push(full_list, {
+                    "name": dom,
+                    "type": qt,
+                    "class": packet.CLASS_IN,
+                    "ttl": ttl_i,
+                    "rdlength": 0,
+                    "data": item
+                });
+            }
+            i = i + 1;
+        }
+    }
+
+    cache_mu.lock();
     CACHE[cache_key] = {
         "domain": dom,
-        "type": int(qtype),
-        "records": records,
+        "type": qt,
+        "records": data_list,
+        "full_records": full_list,
         "expires_at": expires_at,
-        "ttl": int(ttl_seconds)
+        "ttl": ttl_i
     };
+    cache_mu.unlock();
     return true;
 };
 
@@ -45,14 +87,21 @@ let resolve_records = fn(domain, qtype = 1, dns_server = "8.8.8.8:53", timeout_m
     let now = time_now();
 
     // Check in-memory TTL cache first
-    if (CACHE[cache_key] != null) {
-        let entry = CACHE[cache_key];
-        if (now < entry["expires_at"]) {
-            return entry["full_records"];
+    cache_mu.lock();
+    let cached_entry = CACHE[cache_key];
+    if (cached_entry != null) {
+        if (now < cached_entry["expires_at"]) {
+            let full_rec = cached_entry["full_records"];
+            cache_mu.unlock();
+            if (full_rec != null) {
+                return full_rec;
+            }
+            return [];
         } else {
             delete(CACHE, cache_key);
         }
     }
+    cache_mu.unlock();
 
     // Normalize server address
     let srv_addr = str(dns_server);
@@ -60,8 +109,12 @@ let resolve_records = fn(domain, qtype = 1, dns_server = "8.8.8.8:53", timeout_m
         srv_addr = srv_addr + ":53";
     }
 
-    // Construct RFC 1035 query datagram
-    let query_pkt = packet.encode_query(dom, target_type);
+    // Construct RFC 1035 query datagram with explicit TX-ID
+    let query_id = random_int(1, 65535);
+    let query_pkt = packet.encode_query(dom, target_type, query_id);
+    if (query_pkt == null) {
+        return [];
+    }
 
     // Create ephemeral UDP socket
     let sock = net.create_udp_socket();
@@ -85,7 +138,7 @@ let resolve_records = fn(domain, qtype = 1, dns_server = "8.8.8.8:53", timeout_m
     }
 
     let decoded = packet.decode_response(pkt["data"]);
-    if (decoded == null || decoded["rcode"] != 0) {
+    if (decoded == null || decoded["id"] != query_id || decoded["qr"] != 1 || decoded["rcode"] != 0) {
         return [];
     }
 
@@ -108,7 +161,8 @@ let resolve_records = fn(domain, qtype = 1, dns_server = "8.8.8.8:53", timeout_m
 
     // Cache results if records were found
     if (len(records) > 0) {
-        let exp = now + float(min_ttl);
+        let exp = time_now() + float(min_ttl);
+        cache_mu.lock();
         CACHE[cache_key] = {
             "domain": dom,
             "type": target_type,
@@ -117,6 +171,7 @@ let resolve_records = fn(domain, qtype = 1, dns_server = "8.8.8.8:53", timeout_m
             "expires_at": exp,
             "ttl": min_ttl
         };
+        cache_mu.unlock();
     }
 
     return records;
@@ -131,12 +186,14 @@ let resolve = fn(domain, qtype = 1, dns_server = "8.8.8.8:53", timeout_ms = 2000
     let now = time_now();
 
     // Check cache
-    if (CACHE[cache_key] != null) {
-        let entry = CACHE[cache_key];
-        if (now < entry["expires_at"]) {
-            return entry["records"];
-        }
+    cache_mu.lock();
+    let entry = CACHE[cache_key];
+    if (entry != null && now < entry["expires_at"]) {
+        let cached_recs = entry["records"];
+        cache_mu.unlock();
+        return cached_recs;
     }
+    cache_mu.unlock();
 
     let full_records = resolve_records(dom, target_type, dns_server, timeout_ms);
     let results = [];

@@ -2,6 +2,8 @@ package vm
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -10,15 +12,39 @@ import (
 
 func getSortedHashKeys(h *object.Hash) []object.Object {
 	h.Mu.RLock()
-	defer h.Mu.RUnlock()
 	keys := make([]object.Object, 0, len(h.Pairs))
 	for _, pair := range h.Pairs {
 		keys = append(keys, pair.Key)
 	}
+	h.Mu.RUnlock()
 	sort.Slice(keys, func(i, j int) bool {
 		return keys[i].Inspect() < keys[j].Inspect()
 	})
 	return keys
+}
+
+func isNumericNaN(o object.Object) bool {
+	switch v := o.(type) {
+	case *object.Float:
+		return math.IsNaN(v.Value)
+	case *object.BigFloat:
+		return v.Value == nil
+	default:
+		return false
+	}
+}
+
+func safeBigFloatCmp(a, b *big.Float) (cmp int, ok bool) {
+	if a == nil || b == nil {
+		return 0, false
+	}
+	defer func() {
+		if recover() != nil {
+			cmp = 0
+			ok = false
+		}
+	}()
+	return a.Cmp(b), true
 }
 
 func computeSliceBounds(length int64, startObj, endObj, stepObj object.Object) (int64, int64, int64, error) {
@@ -352,13 +378,7 @@ func init() {
 				if !ok {
 					return &object.Error{Message: fmt.Sprintf("argument to `keys` must be HASH, got %s", args[0].Type())}
 				}
-				hash.Mu.RLock()
-				defer hash.Mu.RUnlock()
-				elements := make([]object.Object, 0, len(hash.Pairs))
-				for _, pair := range hash.Pairs {
-					elements = append(elements, pair.Key)
-				}
-				return &object.Array{Elements: elements}
+				return &object.Array{Elements: getSortedHashKeys(hash)}
 			},
 		},
 		"values": {
@@ -611,6 +631,9 @@ func init() {
 				arr.Mu.RUnlock()
 
 				typeRank := func(o object.Object) int {
+					if o == nil {
+						return 0
+					}
 					switch o.(type) {
 					case *object.Null:
 						return 0
@@ -628,12 +651,15 @@ func init() {
 						return 6
 					}
 				}
-				sort.Slice(newElems, func(i, j int) bool {
+				sort.SliceStable(newElems, func(i, j int) bool {
 					o1 := newElems[i]
 					o2 := newElems[j]
 					r1, r2 := typeRank(o1), typeRank(o2)
 					if r1 != r2 {
 						return r1 < r2
+					}
+					if o1 == nil || o2 == nil {
+						return o1 == nil && o2 != nil
 					}
 					switch v1 := o1.(type) {
 					case *object.Null:
@@ -643,10 +669,18 @@ func init() {
 							return !v1.Value && v2.Value
 						}
 					case *object.Integer, *object.Float, *object.BigInt, *object.BigFloat:
+						nan1 := isNumericNaN(o1)
+						nan2 := isNumericNaN(o2)
+						if nan1 || nan2 {
+							// Strict weak ordering: NaN sorts after all finite/Inf numbers; NaN == NaN for ordering
+							return !nan1 && nan2
+						}
 						bf1, ok1 := toBigFloat(o1)
 						bf2, ok2 := toBigFloat(o2)
 						if ok1 && ok2 {
-							return bf1.Cmp(bf2) < 0
+							if cmp, valid := safeBigFloatCmp(bf1, bf2); valid {
+								return cmp < 0
+							}
 						}
 					case *object.String:
 						if v2, ok := o2.(*object.String); ok {

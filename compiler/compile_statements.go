@@ -29,18 +29,17 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		}
 
 	case *ast.ExpressionStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if fnLit, ok := node.Expression.(*ast.FunctionLiteral); ok && fnLit.Name != "" {
-			symbol := c.symbolTable.Define(fnLit.Name, false)
+			if err := c.checkNotConstRedecl(fnLit.Name, node.Token.Line, node.Token.Col); err != nil {
+				return true, err
+			}
+			symbol := c.defineScopedVar(fnLit.Name, false)
 			err := c.Compile(node.Expression)
 			if err != nil {
 				return true, err
 			}
-			if symbol.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, symbol.Index)
-			} else {
-				c.emit(code.OpSetLocal, symbol.Index)
-			}
+			c.emitDefineVar(symbol)
 			c.emit(code.OpNull)
 			c.emit(code.OpPop)
 			return true, nil
@@ -52,68 +51,66 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		c.emit(code.OpPop)
 
 	case *ast.BlockStatement:
+		c.setLine(node.Token)
+		savedSym := c.symbolTable
 		c.enterBlockScope()
+		defer func() {
+			c.symbolTable = savedSym
+		}()
 		for _, s := range node.Statements {
 			err := c.Compile(s)
 			if err != nil {
-				c.leaveBlockScope()
 				return true, err
 			}
 		}
-		c.leaveBlockScope()
 
 	case *ast.LetStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if node.Pattern != nil {
 			return true, c.compileDestructuring(node.Pattern, node.Value, false, node.Token)
 		}
-		if existing, ok := c.symbolTable.store[node.Name.Value]; ok && existing.IsConst && (existing.File == c.currentFile) {
-			return true, c.makeError(node.Token.Line, node.Token.Col, "cannot re-declare constant '%s'", node.Name.Value)
+		if err := c.checkNotConstRedecl(node.Name.Value, node.Token.Line, node.Token.Col); err != nil {
+			return true, err
 		}
 		if fnLit, ok := node.Value.(*ast.FunctionLiteral); ok && fnLit.Name == "" {
 			fnLit.Name = node.Name.Value
 		}
-		symbol := c.symbolTable.Define(node.Name.Value, false)
+		symbol := c.defineScopedVar(node.Name.Value, false)
 		err := c.Compile(node.Value)
 		if err != nil {
 			return true, err
 		}
-		if symbol.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, symbol.Index)
-		} else {
-			c.emit(code.OpSetLocal, symbol.Index)
-		}
+		c.emitDefineVar(symbol)
 
 	case *ast.ConstStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if node.Pattern != nil {
 			return true, c.compileDestructuring(node.Pattern, node.Value, true, node.Token)
 		}
-		if existing, ok := c.symbolTable.store[node.Name.Value]; ok && (existing.File == c.currentFile) {
+		if _, ok := c.symbolTable.store[node.Name.Value]; ok {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "cannot re-declare constant '%s'", node.Name.Value)
 		}
 		if fnLit, ok := node.Value.(*ast.FunctionLiteral); ok && fnLit.Name == "" {
 			fnLit.Name = node.Name.Value
 		}
-		symbol := c.symbolTable.Define(node.Name.Value, true)
+		symbol := c.defineScopedVar(node.Name.Value, true)
 		err := c.Compile(node.Value)
 		if err != nil {
 			return true, err
 		}
-		if symbol.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, symbol.Index)
-		} else {
-			c.emit(code.OpSetLocal, symbol.Index)
-		}
+		c.emitDefineVar(symbol)
 
 	case *ast.ReassignStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		symbol, ok := c.symbolTable.Resolve(node.Name.Value)
 		if !ok {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "cannot assign to undefined variable '%s'", node.Name.Value)
 		}
 		if symbol.IsConst {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "cannot reassign to constant variable '%s'", node.Name.Value)
+		}
+		if symbol.Scope != GlobalScope && symbol.Scope != LocalScope && symbol.Scope != FreeScope {
+			return true, c.makeError(node.Token.Line, node.Token.Col, "cannot assign to %s variable '%s'", symbol.Scope, node.Name.Value)
 		}
 
 		if node.Operator == "=" {
@@ -173,12 +170,10 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			c.emit(code.OpSetLocal, symbol.Index)
 		} else if symbol.Scope == FreeScope {
 			c.emit(code.OpSetFree, symbol.Index)
-		} else {
-			return true, fmt.Errorf("cannot assign to %s variable %s", symbol.Scope, node.Name.Value)
 		}
 
 	case *ast.IndexAssignStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if node.Operator == "=" || node.Operator == "" {
 			err := c.Compile(node.Left)
 			if err != nil {
@@ -204,24 +199,16 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			if err != nil {
 				return true, err
 			}
-			tSym := c.symbolTable.Define(targetTemp, false)
-			if tSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, tSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, tSym.Index)
-			}
+			tSym := c.defineScopedVar(targetTemp, false)
+			c.emitDefineVar(tSym)
 
 			// 2. Evaluate index once and save in temp
 			err = c.Compile(node.Index)
 			if err != nil {
 				return true, err
 			}
-			iSym := c.symbolTable.Define(idxTemp, false)
-			if iSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, iSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, iSym.Index)
-			}
+			iSym := c.defineScopedVar(idxTemp, false)
+			c.emitDefineVar(iSym)
 
 			// 3. Load target[index]
 			c.loadSymbol(tSym)
@@ -259,24 +246,16 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			if err != nil {
 				return true, err
 			}
-			tSym := c.symbolTable.Define(targetTemp, false)
-			if tSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, tSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, tSym.Index)
-			}
+			tSym := c.defineScopedVar(targetTemp, false)
+			c.emitDefineVar(tSym)
 
 			// 2. Evaluate index once and save in temp
 			err = c.Compile(node.Index)
 			if err != nil {
 				return true, err
 			}
-			iSym := c.symbolTable.Define(idxTemp, false)
-			if iSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, iSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, iSym.Index)
-			}
+			iSym := c.defineScopedVar(idxTemp, false)
+			c.emitDefineVar(iSym)
 
 			// 3. For OpSetIndex, stack requires: left, index, new_value
 			c.loadSymbol(tSym)
@@ -310,241 +289,17 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		}
 
 	case *ast.ForInStatement:
-		c.enterBlockScope()
-		c.currentLine = node.Token.Line
-		c.iterCount++
-		iterName := fmt.Sprintf("__iter_%d", c.iterCount)
-		idxName := fmt.Sprintf("__idx_%d", c.iterCount)
-
-		// 1. Compile iterable & store in iterName
-		err := c.Compile(node.Iterable)
-		if err != nil {
-			c.leaveBlockScope()
-			return true, err
-		}
-		iterSym := c.symbolTable.Define(iterName, false)
-		if iterSym.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, iterSym.Index)
-		} else {
-			c.emit(code.OpSetLocal, iterSym.Index)
-		}
-
-		// 2. Initialize idx = 0
-		c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: 0}))
-		idxSym := c.symbolTable.Define(idxName, false)
-		if idxSym.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, idxSym.Index)
-		} else {
-			c.emit(code.OpSetLocal, idxSym.Index)
-		}
-
-		// 3. Define item and optional index variable in current scope
-		itemSym := c.symbolTable.Define(node.Item.Value, false)
-		var userIdxSym Symbol
-		if node.Index != nil {
-			userIdxSym = c.symbolTable.Define(node.Index.Value, false)
-		}
-
-		// 4. Loop start condition: __iter_len(iter) > idx
-		loopStart := len(c.currentInstructions())
-		c.loops = append(c.loops, LoopContext{continuePos: -1, breakJumps: []int{}, continueJumps: []int{}})
-
-		lenSym, ok := c.symbolTable.Resolve("__iter_len")
-		if !ok {
-			return true, c.makeError(node.Token.Line, node.Token.Col, "builtin '__iter_len' not found for loop iteration")
-		}
-		c.loadSymbol(lenSym)
-		c.loadSymbol(iterSym)
-		c.emit(code.OpCall, 1)
-
-		c.loadSymbol(idxSym)
-		c.emit(code.OpGreaterThan)
-
-		jumpNotTruthyPos := c.emit(code.OpJumpNotTruthy, 9999)
-
-		// 5. Fetch loop variables
-		if node.Index != nil {
-			// 2 variables: for k, v in iter
-			keySym, _ := c.symbolTable.Resolve("__iter_key")
-			c.loadSymbol(keySym)
-			c.loadSymbol(iterSym)
-			c.loadSymbol(idxSym)
-			c.emit(code.OpCall, 2)
-			if userIdxSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, userIdxSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, userIdxSym.Index)
-			}
-
-			valSym, _ := c.symbolTable.Resolve("__iter_val")
-			c.loadSymbol(valSym)
-			c.loadSymbol(iterSym)
-			c.loadSymbol(idxSym)
-			c.emit(code.OpCall, 2)
-			if itemSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, itemSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, itemSym.Index)
-			}
-		} else {
-			// 1 variable: for x in iter
-			itemFnSym, _ := c.symbolTable.Resolve("__iter_item")
-			c.loadSymbol(itemFnSym)
-			c.loadSymbol(iterSym)
-			c.loadSymbol(idxSym)
-			c.emit(code.OpCall, 2)
-			if itemSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, itemSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, itemSym.Index)
-			}
-		}
-
-		// 6. Compile body
-		err = c.Compile(node.Body)
-		if err != nil {
-			c.leaveBlockScope()
-			c.loops = c.loops[:len(c.loops)-1]
-			return true, err
-		}
-
-		// 7. Increment idx (continue jump target)
-		continuePos := len(c.currentInstructions())
-		c.loadSymbol(idxSym)
-		c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: 1}))
-		c.emit(code.OpAdd)
-		if idxSym.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, idxSym.Index)
-		} else {
-			c.emit(code.OpSetLocal, idxSym.Index)
-		}
-
-		c.emit(code.OpJump, loopStart)
-
-		// 8. Backpatch break, continue, and loop-exit jumps
-		afterLoopPos := len(c.currentInstructions())
-		c.changeOperand(jumpNotTruthyPos, afterLoopPos)
-
-		currentLoop := c.loops[len(c.loops)-1]
-		c.loops = c.loops[:len(c.loops)-1]
-
-		for _, bPos := range currentLoop.breakJumps {
-			c.changeOperand(bPos, afterLoopPos)
-		}
-		for _, cPos := range currentLoop.continueJumps {
-			c.changeOperand(cPos, continuePos)
-		}
-		c.leaveBlockScope()
+		return true, c.compileForInStatement(node)
 
 	case *ast.StructStatement:
-		c.currentLine = node.Token.Line
-		structSym := c.symbolTable.Define(node.Name.Value, false)
-		c.enterScope()
-
-		for _, e := range node.Embeds {
-			c.symbolTable.Define(e.Value, false)
-		}
-		for _, f := range node.Fields {
-			c.symbolTable.Define(f.Value, false)
-		}
-
-		for _, m := range node.Methods {
-			err := c.Compile(m)
-			if err != nil {
-				return true, err
-			}
-			for i := len(c.constants) - 1; i >= 0; i-- {
-				if cf, ok := c.constants[i].(*object.CompiledFunction); ok {
-					cf.IsMethod = true
-					break
-				}
-			}
-			fnSym := c.symbolTable.Define(m.Name, false)
-			c.emit(code.OpSetLocal, fnSym.Index)
-		}
-
-		numPairs := 1 + len(node.Fields) + len(node.Methods) + len(node.Embeds)
-		if len(node.Embeds) > 0 {
-			numPairs++ // for __embeds__ array
-		}
-
-		c.emit(code.OpConstant, c.addConstant(&object.String{Value: "__struct__"}))
-		c.emit(code.OpConstant, c.addConstant(&object.String{Value: node.Name.Value}))
-
-		for _, e := range node.Embeds {
-			c.emit(code.OpConstant, c.addConstant(&object.String{Value: e.Value}))
-			sym, _ := c.symbolTable.Resolve(e.Value)
-			c.loadSymbol(sym)
-		}
-
-		if len(node.Embeds) > 0 {
-			c.emit(code.OpConstant, c.addConstant(&object.String{Value: "__embeds__"}))
-			for _, e := range node.Embeds {
-				sym, _ := c.symbolTable.Resolve(e.Value)
-				c.loadSymbol(sym)
-			}
-			c.emit(code.OpArray, len(node.Embeds))
-		}
-
-		for _, f := range node.Fields {
-			c.emit(code.OpConstant, c.addConstant(&object.String{Value: f.Value}))
-			sym, _ := c.symbolTable.Resolve(f.Value)
-			c.loadSymbol(sym)
-		}
-
-		for _, m := range node.Methods {
-			c.emit(code.OpConstant, c.addConstant(&object.String{Value: m.Name}))
-			sym, _ := c.symbolTable.Resolve(m.Name)
-			c.loadSymbol(sym)
-		}
-
-		c.emit(code.OpHash, numPairs*2)
-		c.emit(code.OpReturnValue)
-
-		freeSymbols := c.symbolTable.FreeSymbols
-		numLocals := c.symbolTable.numDefinitions
-		instructions, sourceLines := c.leaveScope()
-
-		for _, s := range freeSymbols {
-			switch s.Scope {
-			case LocalScope:
-				c.emit(code.OpGetLocalCell, s.Index)
-			case FreeScope:
-				c.emit(code.OpGetFreeCell, s.Index)
-			case FunctionScope:
-				c.emit(code.OpCurrentClosure)
-			default:
-				c.loadSymbol(s)
-			}
-		}
-
-		freeNames := make([]string, len(freeSymbols))
-		for i, s := range freeSymbols {
-			freeNames[i] = s.Name
-		}
-
-		compiledFn := &object.CompiledFunction{
-			Name:          node.Name.Value,
-			Instructions:  instructions,
-			NumLocals:     numLocals,
-			NumParameters: len(node.Embeds) + len(node.Fields),
-			SourceMap:     sourceLines,
-			FreeNames:     freeNames,
-			Contract:      c.currentContract,
-		}
-
-		fnIndex := c.addConstant(compiledFn)
-		c.emit(code.OpClosure, fnIndex, len(freeSymbols))
-
-		if structSym.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, structSym.Index)
-		} else {
-			c.emit(code.OpSetLocal, structSym.Index)
-		}
+		return true, c.compileStructStatement(node)
 
 	case *ast.EnumStatement:
-		c.currentLine = node.Token.Line
-		enumSym := c.symbolTable.Define(node.Name.Value, false)
+		c.setLine(node.Token)
+		if err := c.checkNotConstRedecl(node.Name.Value, node.Token.Line, node.Token.Col); err != nil {
+			return true, err
+		}
+		enumSym := c.defineScopedVar(node.Name.Value, false)
 
 		currentVal := int64(0)
 		numPairs := 0
@@ -578,278 +333,22 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		numPairs++
 
 		c.emit(code.OpHash, numPairs*2)
-
-		if enumSym.Scope == GlobalScope {
-			c.emit(code.OpSetGlobal, enumSym.Index)
-		} else {
-			c.emit(code.OpSetLocal, enumSym.Index)
-		}
+		c.emitDefineVar(enumSym)
 
 	case *ast.ImportStatement:
-		c.currentLine = node.Token.Line
-		filePath, err := c.resolveModulePath(node.Path)
-		if err != nil {
-			return true, c.makeError(node.Token.Line, node.Token.Col, "cannot import module '%s': %s", node.Path, err)
-		}
-
-		canonicalKey := filePath
-		if !strings.HasPrefix(filePath, "embed:") {
-			if abs, err := filepath.Abs(filePath); err == nil {
-				canonicalKey = filepath.Clean(abs)
-			} else {
-				canonicalKey = filepath.Clean(filePath)
-			}
-		}
-
-		if c.importingModules[canonicalKey] {
-			return true, c.makeError(node.Token.Line, node.Token.Col, "circular import detected: module '%s' is already being imported", node.Path)
-		}
-
-		// Stage 4: In-Memory Module Singleton Table
-		singletonSym, isCached := c.moduleSingletons[canonicalKey]
-		if !isCached {
-			c.importingModules[canonicalKey] = true
-			defer func() {
-				delete(c.importingModules, canonicalKey)
-			}()
-			c.importedModules[canonicalKey] = true
-
-			var data []byte
-			var err error
-			if strings.HasPrefix(filePath, "embed:modulefs/") && c.moduleFS != nil {
-				relPath := strings.TrimPrefix(filePath, "embed:modulefs/")
-				data, err = fs.ReadFile(c.moduleFS, relPath)
-			} else if strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") {
-				data, err = stdlib.ReadFile(filePath)
-			} else if strings.HasPrefix(filePath, "embed:bundle/") || strings.HasPrefix(filePath, "embed:/bundle/") {
-				data, err = pkg.ReadActiveBundleFile(filePath)
-			} else {
-				data, err = os.ReadFile(filePath)
-			}
-			if err != nil {
-				return true, c.makeError(node.Token.Line, node.Token.Col, "cannot import module '%s': %s", node.Path, err)
-			}
-
-			// Track in compiler bundle discovery tables (avoid clobbering on colliding relative paths)
-			if c.importedModulePaths != nil {
-				if existing, exists := c.importedModulePaths[node.Path]; !exists || existing == canonicalKey {
-					c.importedModulePaths[node.Path] = canonicalKey
-				} else {
-					c.importedModulePaths[canonicalKey] = canonicalKey
-				}
-			}
-			if c.importedModuleSources != nil {
-				c.importedModuleSources[canonicalKey] = data
-			}
-
-			// Discover and record package manifest & permission contract
-			manifest, _ := pkg.FindPackageManifest(filePath)
-			if manifest != nil && c.importedModuleManifests != nil {
-				c.importedModuleManifests[canonicalKey] = manifest
-			}
-
-			var contract *object.PackageContract
-			if manifest != nil {
-				contract = &object.PackageContract{
-					PackageName:     manifest.Name,
-					Network:         manifest.Permissions.Network,
-					FilesystemRead:  manifest.Permissions.FilesystemRead,
-					FilesystemWrite: manifest.Permissions.FilesystemWrite,
-					Subprocess:      manifest.Permissions.Subprocess,
-					Declared:        true,
-				}
-			}
-
-			l := lexer.New(string(data))
-			p := parser.New(l)
-			moduleProgram := p.ParseProgram()
-			if len(p.SyntaxErrors) > 0 {
-				return true, c.makeError(node.Token.Line, node.Token.Col, "syntax error in module '%s': %s", node.Path, p.SyntaxErrors[0].Message)
-			} else if len(p.Errors()) > 0 {
-				return true, c.makeError(node.Token.Line, node.Token.Col, "syntax error in module '%s': %s", node.Path, p.Errors()[0])
-			}
-
-			prevBaseDir := c.BaseDir
-			if strings.HasPrefix(filePath, "embed:modulefs/") || strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") || strings.HasPrefix(filePath, "embed:bundle/") || strings.HasPrefix(filePath, "embed:/bundle/") {
-				c.BaseDir = path.Dir(filePath)
-			} else {
-				c.BaseDir = filepath.Dir(filePath)
-			}
-
-			prevFile := c.currentFile
-			prevSource := c.currentSource
-			prevContract := c.currentContract
-			prevSymTable := c.symbolTable
-			prevTryStack := c.tryStack
-
-			// Compile module in an isolated symbol table so module declarations do not overwrite caller bindings
-			modSymTable := NewModuleSymbolTable(c.rootSymbolTable())
-			c.symbolTable = modSymTable
-			c.tryStack = nil
-			c.SetCurrentFile(canonicalKey, string(data))
-			c.currentContract = contract
-
-			// Emit OpEnterPackage if a package contract is active
-			var enteredContract bool
-			if contract != nil {
-				contractIdx := c.addConstant(contract)
-				c.emit(code.OpEnterPackage, contractIdx)
-				enteredContract = true
-			}
-
-			restoreFileCtx := func() {
-				if enteredContract {
-					c.emit(code.OpLeavePackage)
-					enteredContract = false
-				}
-				c.BaseDir = prevBaseDir
-				c.symbolTable = prevSymTable
-				c.tryStack = prevTryStack
-				c.SetCurrentFile(prevFile, prevSource)
-				c.currentContract = prevContract
-			}
-
-			exportedNames := []string{}
-			for _, stmt := range moduleProgram.Statements {
-				switch s := stmt.(type) {
-				case *ast.LetStatement:
-					if s.Name != nil {
-						exportedNames = append(exportedNames, s.Name.Value)
-					} else if s.Pattern != nil {
-						switch pat := s.Pattern.(type) {
-						case *ast.ArrayPattern:
-							for _, el := range pat.Elements {
-								if rp, ok := el.(*ast.RestPattern); ok && rp.Target != nil {
-									exportedNames = append(exportedNames, rp.Target.Value)
-								} else if ident, ok := el.(*ast.Identifier); ok {
-									exportedNames = append(exportedNames, ident.Value)
-								}
-							}
-						case *ast.HashPattern:
-							for _, key := range pat.Keys {
-								exportedNames = append(exportedNames, key.Value)
-							}
-						case *ast.TuplePattern:
-							for _, el := range pat.Elements {
-								if rp, ok := el.(*ast.RestPattern); ok && rp.Target != nil {
-									exportedNames = append(exportedNames, rp.Target.Value)
-								} else if ident, ok := el.(*ast.Identifier); ok {
-									exportedNames = append(exportedNames, ident.Value)
-								}
-							}
-						}
-					}
-				case *ast.ConstStatement:
-					if s.Name != nil {
-						exportedNames = append(exportedNames, s.Name.Value)
-					} else if s.Pattern != nil {
-						switch pat := s.Pattern.(type) {
-						case *ast.ArrayPattern:
-							for _, el := range pat.Elements {
-								if rp, ok := el.(*ast.RestPattern); ok && rp.Target != nil {
-									exportedNames = append(exportedNames, rp.Target.Value)
-								} else if ident, ok := el.(*ast.Identifier); ok {
-									exportedNames = append(exportedNames, ident.Value)
-								}
-							}
-						case *ast.HashPattern:
-							for _, key := range pat.Keys {
-								exportedNames = append(exportedNames, key.Value)
-							}
-						case *ast.TuplePattern:
-							for _, el := range pat.Elements {
-								if rp, ok := el.(*ast.RestPattern); ok && rp.Target != nil {
-									exportedNames = append(exportedNames, rp.Target.Value)
-								} else if ident, ok := el.(*ast.Identifier); ok {
-									exportedNames = append(exportedNames, ident.Value)
-								}
-							}
-						}
-					}
-				case *ast.ExpressionStatement:
-					if fnLit, ok := s.Expression.(*ast.FunctionLiteral); ok && fnLit.Name != "" {
-						exportedNames = append(exportedNames, fnLit.Name)
-					}
-				case *ast.StructStatement:
-					exportedNames = append(exportedNames, s.Name.Value)
-				case *ast.EnumStatement:
-					exportedNames = append(exportedNames, s.Name.Value)
-				case *ast.ImportStatement:
-					if s.Alias != "" {
-						exportedNames = append(exportedNames, s.Alias)
-					}
-				}
-				err := c.Compile(stmt)
-				if err != nil {
-					restoreFileCtx()
-					return true, err
-				}
-			}
-			c.moduleExports[canonicalKey] = exportedNames
-			exportSyms := make(map[string]Symbol, len(exportedNames))
-
-			// Construct immutable module singleton export hash ONCE from module's isolated symbol table
-			for _, name := range exportedNames {
-				c.emit(code.OpConstant, c.addConstant(&object.String{Value: name}))
-				sym, ok := modSymTable.Resolve(name)
-				if !ok {
-					c.emit(code.OpNull)
-				} else {
-					exportSyms[name] = sym
-					c.loadSymbol(sym)
-				}
-			}
-			c.moduleExportSymbols[canonicalKey] = exportSyms
-			c.emit(code.OpHash, len(exportedNames)*2)
-
-			restoreFileCtx()
-
-			// Mark as immutable module and register in VM module singleton table
-			modPathConst := c.addConstant(&object.String{Value: canonicalKey})
-			c.emit(code.OpModule, modPathConst)
-
-			// Define global singleton symbol to hold the immutable hash
-			singletonName := fmt.Sprintf("__mod_singleton_%d", len(c.moduleSingletons))
-			singletonSym = c.rootSymbolTable().DefineGlobal(singletonName, true)
-			c.emit(code.OpSetGlobal, singletonSym.Index)
-			c.moduleSingletons[canonicalKey] = singletonSym
-		}
-
-		if node.Alias != "" {
-			c.loadSymbol(singletonSym)
-			aliasSym := c.symbolTable.Define(node.Alias, false)
-			if aliasSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, aliasSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, aliasSym.Index)
-			}
-		} else {
-			exportSyms := c.moduleExportSymbols[canonicalKey]
-			for _, name := range c.moduleExports[canonicalKey] {
-				if sym, ok := exportSyms[name]; ok {
-					if c.symbolTable.Outer == nil && !c.symbolTable.isBlock {
-						c.symbolTable.store[name] = sym
-					} else {
-						target := c.symbolTable.Define(name, sym.IsConst)
-						c.loadSymbol(sym)
-						if target.Scope == GlobalScope {
-							c.emit(code.OpSetGlobal, target.Index)
-						} else {
-							c.emit(code.OpSetLocal, target.Index)
-						}
-					}
-				}
-			}
-		}
+		return true, c.compileImportStatement(node)
 
 	case *ast.WhileStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
+		outerLoops := c.loops
+		defer func() {
+			c.loops = outerLoops
+		}()
 		loopStart := len(c.currentInstructions())
 		c.loops = append(c.loops, LoopContext{continuePos: loopStart, breakJumps: []int{}, continueJumps: []int{}})
 
 		err := c.Compile(node.Condition)
 		if err != nil {
-			c.loops = c.loops[:len(c.loops)-1]
 			return true, err
 		}
 
@@ -857,7 +356,6 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 
 		err = c.Compile(node.Body)
 		if err != nil {
-			c.loops = c.loops[:len(c.loops)-1]
 			return true, err
 		}
 
@@ -867,13 +365,13 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		c.changeOperand(jumpNotTruthyPos, afterBodyPos)
 
 		currentLoop := c.loops[len(c.loops)-1]
-		c.loops = c.loops[:len(c.loops)-1]
+		c.loops = outerLoops
 		for _, breakPos := range currentLoop.breakJumps {
 			c.changeOperand(breakPos, afterBodyPos)
 		}
 
 	case *ast.BreakStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if len(c.loops) == 0 {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "'break' statement outside of loop")
 		}
@@ -884,7 +382,7 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		c.loops[len(c.loops)-1].breakJumps = append(c.loops[len(c.loops)-1].breakJumps, breakPos)
 
 	case *ast.ContinueStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		if len(c.loops) == 0 {
 			return true, c.makeError(node.Token.Line, node.Token.Col, "'continue' statement outside of loop")
 		}
@@ -900,7 +398,7 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		}
 
 	case *ast.ReturnStatement:
-		c.currentLine = node.Token.Line
+		c.setLine(node.Token)
 		hasFinally := false
 		for _, t := range c.tryStack {
 			if t.finallyBlock != nil {
@@ -929,12 +427,8 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 			}
 			c.destructCount++
 			retName := fmt.Sprintf("__ret_tmp_%d", c.destructCount)
-			retSym := c.symbolTable.Define(retName, false)
-			if retSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, retSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, retSym.Index)
-			}
+			retSym := c.defineScopedVar(retName, false)
+			c.emitDefineVar(retSym)
 			if err := c.emitEarlyExitCleanup(0); err != nil {
 				return true, err
 			}
@@ -943,100 +437,7 @@ func (c *Compiler) compileStatement(node ast.Node) (bool, error) {
 		}
 
 	case *ast.TryCatchStatement:
-		c.currentLine = node.Token.Line
-		tryCtx := &TryContext{
-			inTryBody:    true,
-			finallyBlock: node.FinallyBlock,
-			loopDepth:    len(c.loops),
-		}
-		c.tryStack = append(c.tryStack, tryCtx)
-		popTryCtx := func() {
-			for i := len(c.tryStack) - 1; i >= 0; i-- {
-				if c.tryStack[i] == tryCtx {
-					c.tryStack = append(c.tryStack[:i], c.tryStack[i+1:]...)
-					break
-				}
-			}
-		}
-
-		pushHandlerPos := c.emit(code.OpPushHandler, 9999)
-
-		err := c.Compile(node.Block)
-		if err != nil {
-			popTryCtx()
-			return true, err
-		}
-
-		tryCtx.inTryBody = false
-		c.emit(code.OpPopHandler)
-		jumpPastCatchPos := c.emit(code.OpJump, 9999)
-
-		catchTarget := len(c.currentInstructions())
-		c.changeOperand(pushHandlerPos, catchTarget)
-
-		if node.CatchBlock != nil {
-			c.enterBlockScope()
-			if node.CatchVar != nil {
-				symbol := c.symbolTable.Define(node.CatchVar.Value, false)
-				if symbol.Scope == GlobalScope {
-					c.emit(code.OpSetGlobal, symbol.Index)
-				} else {
-					c.emit(code.OpSetLocal, symbol.Index)
-				}
-			} else {
-				c.emit(code.OpPop)
-			}
-
-			for _, s := range node.CatchBlock.Statements {
-				err := c.Compile(s)
-				if err != nil {
-					c.leaveBlockScope()
-					popTryCtx()
-					return true, err
-				}
-			}
-			c.leaveBlockScope()
-		} else {
-			// Try-finally without catch: save error, run finally block (without re-triggering own tryCtx), then re-throw.
-			c.enterBlockScope()
-			tmpErrSym := c.symbolTable.Define("__finally_err", false)
-			if tmpErrSym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, tmpErrSym.Index)
-			} else {
-				c.emit(code.OpSetLocal, tmpErrSym.Index)
-			}
-
-			if node.FinallyBlock != nil {
-				savedFinally := tryCtx.finallyBlock
-				tryCtx.finallyBlock = nil
-				err := c.Compile(node.FinallyBlock)
-				tryCtx.finallyBlock = savedFinally
-				if err != nil {
-					c.leaveBlockScope()
-					popTryCtx()
-					return true, err
-				}
-			}
-
-			if tmpErrSym.Scope == GlobalScope {
-				c.emit(code.OpGetGlobal, tmpErrSym.Index)
-			} else {
-				c.emit(code.OpGetLocal, tmpErrSym.Index)
-			}
-			c.emit(code.OpThrow)
-			c.leaveBlockScope()
-		}
-
-		afterCatchPos := len(c.currentInstructions())
-		c.changeOperand(jumpPastCatchPos, afterCatchPos)
-
-		popTryCtx()
-		if node.FinallyBlock != nil {
-			err := c.Compile(node.FinallyBlock)
-			if err != nil {
-				return true, err
-			}
-		}
+		return true, c.compileTryCatchStatement(node)
 
 	case *ast.ThrowStatement:
 		c.currentLine = node.Token.Line
@@ -1146,6 +547,14 @@ func (c *Compiler) resolveModulePath(importPath string) (string, error) {
 	}
 
 	if stdSubpath != "" {
+		// If currently compiling an embedded stdlib module (and no explicit BRAMAND_STDLIB override),
+		// keep transitive std/... imports within the embedded stdlib.
+		if os.Getenv("BRAMAND_STDLIB") == "" && (strings.HasPrefix(normBase, "embed:stdlib/") || strings.HasPrefix(normBase, "embed:/stdlib/")) {
+			if embeddedPath, ok := stdlib.ResolveEmbeddedPath(stdSubpath); ok {
+				return "embed:stdlib/" + embeddedPath, nil
+			}
+		}
+
 		stdlibRoots := []string{}
 		if env := os.Getenv("BRAMAND_STDLIB"); env != "" {
 			stdlibRoots = append(stdlibRoots, env)
@@ -1158,18 +567,11 @@ func (c *Compiler) resolveModulePath(importPath string) (string, error) {
 			)
 		}
 		stdlibRoots = append(stdlibRoots, "stdlib", filepath.Join(".", "stdlib"))
-		if c.BaseDir != "" {
+		if c.BaseDir != "" && !strings.HasPrefix(normBase, "embed:") {
 			stdlibRoots = append(stdlibRoots,
 				filepath.Join(c.BaseDir, "stdlib"),
 				filepath.Join(c.BaseDir, "..", "stdlib"),
 				filepath.Join(c.BaseDir, "..", "..", "stdlib"),
-			)
-		}
-		if homeDir, err := os.UserHomeDir(); err == nil {
-			stdlibRoots = append(stdlibRoots,
-				filepath.Join(homeDir, ".bramand", "stdlib"),
-				filepath.Join(homeDir, ".bramand_libs", "stdlib"),
-				filepath.Join(homeDir, ".bmd_libs", "stdlib"),
 			)
 		}
 
@@ -1192,9 +594,35 @@ func (c *Compiler) resolveModulePath(importPath string) (string, error) {
 			}
 		}
 
-		// Fallback to embedded standard library bundled in the binary
+		// Embedded standard library bundled in the binary takes priority over legacy ~/.bramand/stdlib
 		if embeddedPath, ok := stdlib.ResolveEmbeddedPath(stdSubpath); ok {
 			return "embed:stdlib/" + embeddedPath, nil
+		}
+
+		if homeDir, err := os.UserHomeDir(); err == nil {
+			legacyRoots := []string{
+				filepath.Join(homeDir, ".bramand", "stdlib"),
+				filepath.Join(homeDir, ".bramand_libs", "stdlib"),
+				filepath.Join(homeDir, ".bmd_libs", "stdlib"),
+			}
+			for _, root := range legacyRoots {
+				candidates := []string{
+					filepath.Join(root, "bmd_std", stdSubpath, "index.bmd"),
+					filepath.Join(root, "bmd_std", stdSubpath+".bmd"),
+					filepath.Join(root, "bmd_std", stdSubpath),
+					filepath.Join(root, stdSubpath, "index.bmd"),
+					filepath.Join(root, stdSubpath+".bmd"),
+					filepath.Join(root, stdSubpath),
+				}
+				for _, cand := range candidates {
+					if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+						if abs, err := filepath.Abs(cand); err == nil {
+							return abs, nil
+						}
+						return cand, nil
+					}
+				}
+			}
 		}
 	}
 
@@ -1209,13 +637,15 @@ func (c *Compiler) resolveModulePath(importPath string) (string, error) {
 		}
 	}
 
-	// Also check if bare name matches embedded stdlib (e.g. import "math" or import "json")
-	if embeddedPath, ok := stdlib.ResolveEmbeddedPath(importPath); ok {
-		return "embed:stdlib/" + embeddedPath, nil
+	// Also check if bare name matches embedded stdlib (e.g. import "math" or import "json") unless explicit relative path
+	isExplicitRel := strings.HasPrefix(importPath, "./") || strings.HasPrefix(importPath, "../")
+	if !isExplicitRel && !filepath.IsAbs(importPath) {
+		if embeddedPath, ok := stdlib.ResolveEmbeddedPath(importPath); ok {
+			return "embed:stdlib/" + embeddedPath, nil
+		}
 	}
 
 	// Stage 2: Relative Local Paths (starts with "./" or "../") or local file
-	isExplicitRel := strings.HasPrefix(importPath, "./") || strings.HasPrefix(importPath, "../")
 
 	// Helper to resolve directory entrypoint using Three-Tier Fallback Engine
 	checkDirEntrypoint := func(dir string) (string, bool, error) {
@@ -1357,8 +787,751 @@ func (c *Compiler) resolveModulePath(importPath string) (string, error) {
 	return "", fmt.Errorf("module '%s' not found locally or in ~/.bmd_libs", importPath)
 }
 
+func (c *Compiler) compileForInStatement(node *ast.ForInStatement) error {
+	c.setLine(node.Token)
+	savedSym := c.symbolTable
+	outerLoops := c.loops
+	c.enterBlockScope()
+	defer func() {
+		c.symbolTable = savedSym
+		c.loops = outerLoops
+	}()
+
+	c.iterCount++
+	iterID := c.iterCount
+	iterName := fmt.Sprintf("__iter_%d", iterID)
+	snapName := fmt.Sprintf("__iter_snap_%d", iterID)
+	isHashName := fmt.Sprintf("__iter_ishash_%d", iterID)
+	idxName := fmt.Sprintf("__idx_%d", iterID)
+
+	// 1. Evaluate iterable once and store in local iterSym
+	if err := c.Compile(node.Iterable); err != nil {
+		return err
+	}
+	iterSym := c.symbolTable.DefineLocal(iterName, false)
+	c.emit(code.OpDefLocal, iterSym.Index)
+
+	// 2. Snapshot Hash keys once (O(N log N) total) or String runes once (O(N) total)
+	snapSym := c.symbolTable.DefineLocal(snapName, false)
+	isHashSym := c.symbolTable.DefineLocal(isHashName, false)
+
+	// Check type(iter) == "HASH"
+	if err := c.emitBuiltin("type"); err != nil {
+		return err
+	}
+	c.loadSymbol(iterSym)
+	c.emit(code.OpCall, 1)
+	c.emit(code.OpConstant, c.addConstant(&object.String{Value: "HASH"}))
+	c.emit(code.OpEqual)
+	jumpNotHashPos := c.emit(code.OpJumpNotTruthy, 9999)
+
+	c.emit(code.OpTrue)
+	c.emit(code.OpDefLocal, isHashSym.Index)
+	if err := c.emitBuiltin("keys"); err != nil {
+		return err
+	}
+	c.loadSymbol(iterSym)
+	c.emit(code.OpCall, 1)
+	c.emit(code.OpDefLocal, snapSym.Index)
+	jumpAfterSnapPos1 := c.emit(code.OpJump, 9999)
+
+	// Not HASH: check type(iter) == "STRING"
+	notHashPos := len(c.currentInstructions())
+	c.changeOperand(jumpNotHashPos, notHashPos)
+	c.emit(code.OpFalse)
+	c.emit(code.OpDefLocal, isHashSym.Index)
+
+	if err := c.emitBuiltin("type"); err != nil {
+		return err
+	}
+	c.loadSymbol(iterSym)
+	c.emit(code.OpCall, 1)
+	c.emit(code.OpConstant, c.addConstant(&object.String{Value: "STRING"}))
+	c.emit(code.OpEqual)
+	jumpNotStrPos := c.emit(code.OpJumpNotTruthy, 9999)
+
+	if err := c.emitBuiltin("split"); err != nil {
+		return err
+	}
+	c.loadSymbol(iterSym)
+	c.emit(code.OpConstant, c.addConstant(&object.String{Value: ""}))
+	c.emit(code.OpCall, 2)
+	c.emit(code.OpDefLocal, snapSym.Index)
+	jumpAfterSnapPos2 := c.emit(code.OpJump, 9999)
+
+	// Direct Array / Tuple / Bytes / fallback
+	notStrPos := len(c.currentInstructions())
+	c.changeOperand(jumpNotStrPos, notStrPos)
+	c.loadSymbol(iterSym)
+	c.emit(code.OpDefLocal, snapSym.Index)
+
+	afterSnapPos := len(c.currentInstructions())
+	c.changeOperand(jumpAfterSnapPos1, afterSnapPos)
+	c.changeOperand(jumpAfterSnapPos2, afterSnapPos)
+
+	// 3. Initialize idx = 0
+	c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: 0}))
+	idxSym := c.symbolTable.DefineLocal(idxName, false)
+	c.emit(code.OpDefLocal, idxSym.Index)
+
+	// 4. Define loop variable(s) in LocalScope so each iteration detaches its Cell via OpDefLocal
+	itemSym := c.symbolTable.DefineLocal(node.Item.Value, false)
+	var userIdxSym Symbol
+	if node.Index != nil {
+		userIdxSym = c.symbolTable.DefineLocal(node.Index.Value, false)
+	}
+
+	// 5. Loop start condition: __iter_len(snap) > idx
+	loopStart := len(c.currentInstructions())
+	c.loops = append(c.loops, LoopContext{continuePos: -1, breakJumps: []int{}, continueJumps: []int{}})
+
+	if err := c.emitBuiltin("__iter_len"); err != nil {
+		return err
+	}
+	c.loadSymbol(snapSym)
+	c.emit(code.OpCall, 1)
+
+	c.loadSymbol(idxSym)
+	c.emit(code.OpGreaterThan)
+
+	jumpNotTruthyPos := c.emit(code.OpJumpNotTruthy, 9999)
+
+	// 6. Fetch loop variables per iteration with OpDefLocal
+	if node.Index != nil {
+		c.loadSymbol(isHashSym)
+		jumpNotHashFetch := c.emit(code.OpJumpNotTruthy, 9999)
+
+		// Hash 2-var: k = snap[idx], v = iter[k]
+		c.loadSymbol(snapSym)
+		c.loadSymbol(idxSym)
+		c.emit(code.OpIndex)
+		c.emit(code.OpDefLocal, userIdxSym.Index)
+
+		c.loadSymbol(iterSym)
+		c.loadSymbol(userIdxSym)
+		c.emit(code.OpIndex)
+		c.emit(code.OpDefLocal, itemSym.Index)
+		jumpAfterFetch := c.emit(code.OpJump, 9999)
+
+		// Sequence 2-var: k = idx, v = __iter_item(snap, idx)
+		seqFetchPos := len(c.currentInstructions())
+		c.changeOperand(jumpNotHashFetch, seqFetchPos)
+		c.loadSymbol(idxSym)
+		c.emit(code.OpDefLocal, userIdxSym.Index)
+
+		if err := c.emitBuiltin("__iter_item"); err != nil {
+			return err
+		}
+		c.loadSymbol(snapSym)
+		c.loadSymbol(idxSym)
+		c.emit(code.OpCall, 2)
+		c.emit(code.OpDefLocal, itemSym.Index)
+
+		afterFetchPos := len(c.currentInstructions())
+		c.changeOperand(jumpAfterFetch, afterFetchPos)
+	} else {
+		// 1-var: x = __iter_item(snap, idx)
+		if err := c.emitBuiltin("__iter_item"); err != nil {
+			return err
+		}
+		c.loadSymbol(snapSym)
+		c.loadSymbol(idxSym)
+		c.emit(code.OpCall, 2)
+		c.emit(code.OpDefLocal, itemSym.Index)
+	}
+
+	// 7. Compile body
+	if err := c.Compile(node.Body); err != nil {
+		return err
+	}
+
+	// 8. Increment idx (continue jump target)
+	continuePos := len(c.currentInstructions())
+	c.loadSymbol(idxSym)
+	c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: 1}))
+	c.emit(code.OpAdd)
+	c.emit(code.OpSetLocal, idxSym.Index)
+
+	c.emit(code.OpJump, loopStart)
+
+	// 9. Backpatch break, continue, and loop-exit jumps
+	afterLoopPos := len(c.currentInstructions())
+	c.changeOperand(jumpNotTruthyPos, afterLoopPos)
+
+	currentLoop := c.loops[len(c.loops)-1]
+	c.loops = outerLoops
+
+	for _, bPos := range currentLoop.breakJumps {
+		c.changeOperand(bPos, afterLoopPos)
+	}
+	for _, cPos := range currentLoop.continueJumps {
+		c.changeOperand(cPos, continuePos)
+	}
+	return c.compileErr
+}
+
+func (c *Compiler) compileStructStatement(node *ast.StructStatement) error {
+	c.setLine(node.Token)
+	if err := c.checkNotConstRedecl(node.Name.Value, node.Token.Line, node.Token.Col); err != nil {
+		return err
+	}
+	structSym := c.defineScopedVar(node.Name.Value, false)
+
+	outerLoops := c.loops
+	outerTryStack := c.tryStack
+	savedScopeIdx := c.scopeIndex
+	savedSym := c.symbolTable
+	c.loops = []LoopContext{}
+	c.tryStack = nil
+
+	c.enterScope()
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			c.scopes = c.scopes[:savedScopeIdx+1]
+			c.scopeIndex = savedScopeIdx
+			c.symbolTable = savedSym
+		}
+		c.loops = outerLoops
+		c.tryStack = outerTryStack
+	}()
+
+	for _, e := range node.Embeds {
+		c.symbolTable.Define(e.Value, false)
+	}
+	for _, f := range node.Fields {
+		c.symbolTable.Define(f.Value, false)
+	}
+
+	for _, m := range node.Methods {
+		if err := c.Compile(m); err != nil {
+			return err
+		}
+		for i := len(c.constants) - 1; i >= 0; i-- {
+			if cf, ok := c.constants[i].(*object.CompiledFunction); ok {
+				cf.IsMethod = true
+				break
+			}
+		}
+		fnSym := c.symbolTable.Define(m.Name, false)
+		c.emit(code.OpSetLocal, fnSym.Index)
+	}
+
+	numPairs := 1 + len(node.Fields) + len(node.Methods) + len(node.Embeds)
+	if len(node.Embeds) > 0 {
+		numPairs++ // for __embeds__ array
+	}
+
+	c.emit(code.OpConstant, c.addConstant(&object.String{Value: "__struct__"}))
+	c.emit(code.OpConstant, c.addConstant(&object.String{Value: node.Name.Value}))
+
+	for _, e := range node.Embeds {
+		c.emit(code.OpConstant, c.addConstant(&object.String{Value: e.Value}))
+		sym, _ := c.symbolTable.Resolve(e.Value)
+		c.loadSymbol(sym)
+	}
+
+	if len(node.Embeds) > 0 {
+		c.emit(code.OpConstant, c.addConstant(&object.String{Value: "__embeds__"}))
+		for _, e := range node.Embeds {
+			sym, _ := c.symbolTable.Resolve(e.Value)
+			c.loadSymbol(sym)
+		}
+		c.emit(code.OpArray, len(node.Embeds))
+	}
+
+	for _, f := range node.Fields {
+		c.emit(code.OpConstant, c.addConstant(&object.String{Value: f.Value}))
+		sym, _ := c.symbolTable.Resolve(f.Value)
+		c.loadSymbol(sym)
+	}
+
+	for _, m := range node.Methods {
+		c.emit(code.OpConstant, c.addConstant(&object.String{Value: m.Name}))
+		sym, _ := c.symbolTable.Resolve(m.Name)
+		c.loadSymbol(sym)
+	}
+
+	c.emit(code.OpHash, numPairs*2)
+	c.emit(code.OpReturnValue)
+
+	freeSymbols := c.symbolTable.FreeSymbols
+	numLocals := c.symbolTable.numDefinitions
+	if numLocals > 65535 {
+		return c.makeError(node.Token.Line, node.Token.Col, "struct constructor exceeds maximum of 65535 local variables")
+	}
+	instructions, sourceLines := c.leaveScope()
+	cleaned = true
+	c.loops = outerLoops
+	c.tryStack = outerTryStack
+
+	for _, s := range freeSymbols {
+		switch s.Scope {
+		case LocalScope:
+			c.emit(code.OpGetLocalCell, s.Index)
+		case FreeScope:
+			c.emit(code.OpGetFreeCell, s.Index)
+		case FunctionScope:
+			c.emit(code.OpCurrentClosure)
+		default:
+			c.loadSymbol(s)
+		}
+	}
+
+	freeNames := make([]string, len(freeSymbols))
+	for i, s := range freeSymbols {
+		freeNames[i] = s.Name
+	}
+
+	compiledFn := &object.CompiledFunction{
+		Name:          node.Name.Value,
+		Instructions:  instructions,
+		NumLocals:     numLocals,
+		NumParameters: len(node.Embeds) + len(node.Fields),
+		SourceMap:     sourceLines,
+		FreeNames:     freeNames,
+		Contract:      c.currentContract,
+	}
+
+	fnIndex := c.addConstant(compiledFn)
+	c.emit(code.OpClosure, fnIndex, len(freeSymbols))
+	c.emitDefineVar(structSym)
+	return c.compileErr
+}
+
+func (c *Compiler) compileImportStatement(node *ast.ImportStatement) error {
+	c.setLine(node.Token)
+	if node.Alias == "" && (c.symbolTable.Outer != nil || c.symbolTable.isBlock) {
+		return c.makeError(node.Token.Line, node.Token.Col, "bare import without 'as' alias is only allowed at top-level")
+	}
+	if node.Alias != "" {
+		if err := c.checkNotConstRedecl(node.Alias, node.Token.Line, node.Token.Col); err != nil {
+			return err
+		}
+	}
+
+	filePath, err := c.resolveModulePath(node.Path)
+	if err != nil {
+		return c.makeError(node.Token.Line, node.Token.Col, "cannot import module '%s': %s", node.Path, err)
+	}
+
+	if strings.HasPrefix(filePath, "embed:/") {
+		filePath = "embed:" + strings.TrimPrefix(filePath, "embed:/")
+	}
+	canonicalKey := filePath
+	if !strings.HasPrefix(filePath, "embed:") {
+		if abs, err := filepath.Abs(filePath); err == nil {
+			canonicalKey = filepath.Clean(abs)
+		} else {
+			canonicalKey = filepath.Clean(filePath)
+		}
+	}
+
+	if c.importingModules[canonicalKey] {
+		return c.makeError(node.Token.Line, node.Token.Col, "circular import detected: module '%s' is already being imported", node.Path)
+	}
+
+	singletonSym, isCached := c.moduleSingletons[canonicalKey]
+	if !isCached {
+		c.importingModules[canonicalKey] = true
+		defer func() {
+			delete(c.importingModules, canonicalKey)
+		}()
+		c.importedModules[canonicalKey] = true
+
+		var data []byte
+		if strings.HasPrefix(filePath, "embed:modulefs/") && c.moduleFS != nil {
+			relPath := strings.TrimPrefix(filePath, "embed:modulefs/")
+			data, err = fs.ReadFile(c.moduleFS, relPath)
+		} else if strings.HasPrefix(filePath, "embed:stdlib/") || strings.HasPrefix(filePath, "embed:/stdlib/") {
+			data, err = stdlib.ReadFile(filePath)
+		} else if strings.HasPrefix(filePath, "embed:bundle/") || strings.HasPrefix(filePath, "embed:/bundle/") {
+			data, err = pkg.ReadActiveBundleFile(filePath)
+		} else {
+			data, err = os.ReadFile(filePath)
+		}
+		if err != nil {
+			return c.makeError(node.Token.Line, node.Token.Col, "cannot import module '%s': %s", node.Path, err)
+		}
+
+		if c.importedModulePaths != nil {
+			if existing, exists := c.importedModulePaths[node.Path]; !exists || existing == canonicalKey {
+				c.importedModulePaths[node.Path] = canonicalKey
+			} else {
+				c.importedModulePaths[canonicalKey] = canonicalKey
+			}
+		}
+		if c.importedModuleSources != nil {
+			c.importedModuleSources[canonicalKey] = data
+		}
+
+		manifest, _ := pkg.FindPackageManifest(filePath)
+		if manifest != nil && c.importedModuleManifests != nil {
+			c.importedModuleManifests[canonicalKey] = manifest
+		}
+
+		var contract *object.PackageContract
+		if manifest != nil {
+			contract = &object.PackageContract{
+				PackageName:     manifest.Name,
+				Network:         manifest.Permissions.Network,
+				FilesystemRead:  manifest.Permissions.FilesystemRead,
+				FilesystemWrite: manifest.Permissions.FilesystemWrite,
+				Subprocess:      manifest.Permissions.Subprocess,
+				Declared:        true,
+			}
+		}
+
+		l := lexer.New(string(data))
+		p := parser.New(l)
+		moduleProgram := p.ParseProgram()
+		if len(p.SyntaxErrors) > 0 {
+			return c.makeError(node.Token.Line, node.Token.Col, "syntax error in module '%s': %s", node.Path, p.SyntaxErrors[0].Message)
+		} else if len(p.Errors()) > 0 {
+			return c.makeError(node.Token.Line, node.Token.Col, "syntax error in module '%s': %s", node.Path, p.Errors()[0])
+		}
+
+		prevBaseDir := c.BaseDir
+		prevFile := c.currentFile
+		prevSource := c.currentSource
+		prevContract := c.currentContract
+		prevSymTable := c.symbolTable
+		prevTryStack := c.tryStack
+		prevLoops := c.loops
+		prevLine := c.currentLine
+		savedScopeIdx := c.scopeIndex
+
+		// Compile module initialization into an isolated zero-arg initFn so lazy/scoped imports
+		// initialize once without leaking module locals or OpEnterPackage into caller frames.
+		c.enterScope()
+		cleaned := false
+		defer func() {
+			if !cleaned {
+				c.scopes = c.scopes[:savedScopeIdx+1]
+				c.scopeIndex = savedScopeIdx
+			}
+			c.BaseDir = prevBaseDir
+			c.symbolTable = prevSymTable
+			c.tryStack = prevTryStack
+			c.loops = prevLoops
+			c.currentLine = prevLine
+			c.SetCurrentFile(prevFile, prevSource)
+			c.currentContract = prevContract
+		}()
+
+		if strings.HasPrefix(filePath, "embed:") {
+			c.BaseDir = path.Dir(filePath)
+		} else {
+			c.BaseDir = filepath.Dir(filePath)
+		}
+
+		modSymTable := NewModuleSymbolTable(c.rootSymbolTable())
+		c.symbolTable = modSymTable
+		c.tryStack = nil
+		c.loops = nil
+		c.currentLine = 1
+		c.SetCurrentFile(canonicalKey, string(data))
+		c.currentContract = contract
+
+		var enteredContract bool
+		if contract != nil {
+			contractIdx := c.addConstant(contract)
+			c.emit(code.OpEnterPackage, contractIdx)
+			enteredContract = true
+		}
+
+		exportedNames := []string{}
+		seenExport := make(map[string]bool)
+		addExportName := func(n string) {
+			if n != "" && !seenExport[n] {
+				seenExport[n] = true
+				exportedNames = append(exportedNames, n)
+			}
+		}
+
+		for _, stmt := range moduleProgram.Statements {
+			switch s := stmt.(type) {
+			case *ast.LetStatement:
+				if s.Name != nil {
+					addExportName(s.Name.Value)
+				} else if s.Pattern != nil {
+					collectPatternNames(s.Pattern, addExportName)
+				}
+			case *ast.ConstStatement:
+				if s.Name != nil {
+					addExportName(s.Name.Value)
+				} else if s.Pattern != nil {
+					collectPatternNames(s.Pattern, addExportName)
+				}
+			case *ast.ExpressionStatement:
+				if fnLit, ok := s.Expression.(*ast.FunctionLiteral); ok && fnLit.Name != "" {
+					addExportName(fnLit.Name)
+				}
+			case *ast.StructStatement:
+				addExportName(s.Name.Value)
+			case *ast.EnumStatement:
+				addExportName(s.Name.Value)
+			case *ast.ImportStatement:
+				if s.Alias != "" {
+					addExportName(s.Alias)
+				}
+			}
+			if err := c.Compile(stmt); err != nil {
+				return err
+			}
+		}
+
+		exportSyms := make(map[string]Symbol, len(exportedNames))
+		pairCount := len(exportedNames)
+		for _, name := range exportedNames {
+			c.emit(code.OpConstant, c.addConstant(&object.String{Value: name}))
+			sym, ok := modSymTable.Resolve(name)
+			if !ok {
+				c.emit(code.OpNull)
+			} else {
+				exportSyms[name] = sym
+				c.loadSymbol(sym)
+			}
+		}
+
+		// Alias process.spawn -> spawn_process when bmd_std/process/index.bmd avoids 'let spawn'
+		if strings.HasSuffix(canonicalKey, "bmd_std/process/index.bmd") || strings.HasSuffix(canonicalKey, filepath.Join("bmd_std", "process", "index.bmd")) {
+			if spSym, hasSP := exportSyms["spawn_process"]; hasSP {
+				if _, hasSpawn := exportSyms["spawn"]; !hasSpawn {
+					c.emit(code.OpConstant, c.addConstant(&object.String{Value: "spawn"}))
+					c.loadSymbol(spSym)
+					exportSyms["spawn"] = spSym
+					pairCount++
+				}
+			}
+		}
+
+		c.moduleExports[canonicalKey] = exportedNames
+		c.moduleExportSymbols[canonicalKey] = exportSyms
+
+		c.emit(code.OpHash, pairCount*2)
+		modPathConst := c.addConstant(&object.String{Value: canonicalKey})
+		c.emit(code.OpModule, modPathConst)
+
+		singletonName := fmt.Sprintf("__mod_singleton_%d", len(c.moduleSingletons))
+		singletonSym = c.rootSymbolTable().DefineGlobal(singletonName, true)
+		c.emit(code.OpSetGlobal, singletonSym.Index)
+
+		if enteredContract {
+			c.emit(code.OpLeavePackage)
+		}
+		c.emit(code.OpNull)
+		c.emit(code.OpReturnValue)
+
+		modNumLocals := modSymTable.NumLocals()
+		if modNumLocals > 65535 {
+			return c.makeError(node.Token.Line, node.Token.Col, "module '%s' exceeds maximum of 65535 local variables", node.Path)
+		}
+		initIns, initSrc := c.leaveScope()
+		cleaned = true
+
+		compiledInitFn := &object.CompiledFunction{
+			Name:          "<init:" + node.Path + ">",
+			Instructions:  initIns,
+			NumLocals:     modNumLocals,
+			NumParameters: 0,
+			SourceMap:     initSrc,
+			Contract:      contract,
+		}
+		initFnIdx := c.addConstant(compiledInitFn)
+		c.moduleInitFns[canonicalKey] = initFnIdx
+		c.moduleSingletons[canonicalKey] = singletonSym
+
+		// Restore caller context cleanly
+		c.BaseDir = prevBaseDir
+		c.symbolTable = prevSymTable
+		c.tryStack = prevTryStack
+		c.loops = prevLoops
+		c.currentLine = prevLine
+		c.SetCurrentFile(prevFile, prevSource)
+		c.currentContract = prevContract
+	}
+
+	// Lazy-init guard: if singletonSym == null { initFn(); }
+	initFnIdx := c.moduleInitFns[canonicalKey]
+	c.loadSymbol(singletonSym)
+	c.emit(code.OpNull)
+	c.emit(code.OpEqual)
+	skipInitJump := c.emit(code.OpJumpNotTruthy, 9999)
+	c.emit(code.OpClosure, initFnIdx, 0)
+	c.emit(code.OpCall, 0)
+	c.emit(code.OpPop)
+	c.changeOperand(skipInitJump, len(c.currentInstructions()))
+
+	if node.Alias != "" {
+		c.loadSymbol(singletonSym)
+		aliasSym := c.defineScopedVar(node.Alias, false)
+		c.emitDefineVar(aliasSym)
+	} else {
+		exportSyms := c.moduleExportSymbols[canonicalKey]
+		for _, name := range c.moduleExports[canonicalKey] {
+			if sym, ok := exportSyms[name]; ok {
+				if err := c.checkNotConstRedecl(name, node.Token.Line, node.Token.Col); err != nil {
+					return err
+				}
+				c.symbolTable.store[name] = sym
+			}
+		}
+	}
+	return c.compileErr
+}
+
+func collectPatternNames(pattern ast.Node, add func(string)) {
+	switch pat := pattern.(type) {
+	case *ast.ArrayPattern:
+		for _, el := range pat.Elements {
+			if rp, ok := el.(*ast.RestPattern); ok && rp.Target != nil {
+				add(rp.Target.Value)
+			} else if ident, ok := el.(*ast.Identifier); ok {
+				add(ident.Value)
+			}
+		}
+	case *ast.HashPattern:
+		for _, key := range pat.Keys {
+			if key != nil {
+				add(key.Value)
+			}
+		}
+	case *ast.TuplePattern:
+		for _, el := range pat.Elements {
+			if rp, ok := el.(*ast.RestPattern); ok && rp.Target != nil {
+				add(rp.Target.Value)
+			} else if ident, ok := el.(*ast.Identifier); ok {
+				add(ident.Value)
+			}
+		}
+	}
+}
+
+func (c *Compiler) compileTryCatchStatement(node *ast.TryCatchStatement) error {
+	c.setLine(node.Token)
+	savedTryStack := append([]*TryContext(nil), c.tryStack...)
+	savedSym := c.symbolTable
+	defer func() {
+		c.tryStack = savedTryStack
+		c.symbolTable = savedSym
+	}()
+
+	tryCtx := &TryContext{
+		inTryBody:    true,
+		finallyBlock: node.FinallyBlock,
+		loopDepth:    len(c.loops),
+	}
+	c.tryStack = append(c.tryStack, tryCtx)
+
+	pushHandlerPos := c.emit(code.OpPushHandler, 9999)
+
+	if err := c.Compile(node.Block); err != nil {
+		return err
+	}
+
+	tryCtx.inTryBody = false
+	c.emit(code.OpPopHandler)
+	jumpPastCatchPos := c.emit(code.OpJump, 9999)
+
+	catchTarget := len(c.currentInstructions())
+	c.changeOperand(pushHandlerPos, catchTarget)
+
+	var jumpNormalFinallyPos int = -1
+
+	if node.CatchBlock != nil {
+		catchSavedSym := c.symbolTable
+		c.enterBlockScope()
+
+		if node.CatchVar != nil {
+			if err := c.checkNotConstRedecl(node.CatchVar.Value, node.Token.Line, node.Token.Col); err != nil {
+				c.symbolTable = catchSavedSym
+				return err
+			}
+			symbol := c.defineScopedVar(node.CatchVar.Value, false)
+			c.emitDefineVar(symbol)
+		} else {
+			c.emit(code.OpPop)
+		}
+
+		var catchFinallyHandlerPos int = -1
+		if node.FinallyBlock != nil {
+			// Guard catch block so if catch throws (or exits early), finally still runs.
+			tryCtx.inTryBody = true
+			catchFinallyHandlerPos = c.emit(code.OpPushHandler, 9999)
+		}
+
+		for _, s := range node.CatchBlock.Statements {
+			if err := c.Compile(s); err != nil {
+				c.symbolTable = catchSavedSym
+				return err
+			}
+		}
+
+		if node.FinallyBlock != nil {
+			tryCtx.inTryBody = false
+			c.emit(code.OpPopHandler)
+			jumpNormalFinallyPos = c.emit(code.OpJump, 9999)
+
+			catchThrowTarget := len(c.currentInstructions())
+			c.changeOperand(catchFinallyHandlerPos, catchThrowTarget)
+
+			tmpErrSym := c.defineScopedVar("__catch_finally_err", false)
+			c.emitDefineVar(tmpErrSym)
+
+			savedFinally := tryCtx.finallyBlock
+			tryCtx.finallyBlock = nil
+			err := c.Compile(node.FinallyBlock)
+			tryCtx.finallyBlock = savedFinally
+			if err != nil {
+				c.symbolTable = catchSavedSym
+				return err
+			}
+
+			c.loadSymbol(tmpErrSym)
+			c.emit(code.OpThrow)
+		}
+		c.symbolTable = catchSavedSym
+	} else {
+		// Try-finally without catch: save error, run finally block (without re-triggering own tryCtx), then re-throw.
+		finallySavedSym := c.symbolTable
+		c.enterBlockScope()
+		tmpErrSym := c.defineScopedVar("__finally_err", false)
+		c.emitDefineVar(tmpErrSym)
+
+		if node.FinallyBlock != nil {
+			savedFinally := tryCtx.finallyBlock
+			tryCtx.finallyBlock = nil
+			err := c.Compile(node.FinallyBlock)
+			tryCtx.finallyBlock = savedFinally
+			if err != nil {
+				c.symbolTable = finallySavedSym
+				return err
+			}
+		}
+
+		c.loadSymbol(tmpErrSym)
+		c.emit(code.OpThrow)
+		c.symbolTable = finallySavedSym
+	}
+
+	afterCatchPos := len(c.currentInstructions())
+	c.changeOperand(jumpPastCatchPos, afterCatchPos)
+	if jumpNormalFinallyPos != -1 {
+		c.changeOperand(jumpNormalFinallyPos, afterCatchPos)
+	}
+
+	c.tryStack = savedTryStack
+	if node.FinallyBlock != nil {
+		if err := c.Compile(node.FinallyBlock); err != nil {
+			return err
+		}
+	}
+	return c.compileErr
+}
+
 func (c *Compiler) compileDestructuring(pattern ast.Node, value ast.Expression, isConst bool, tok token.Token) error {
-	c.currentLine = tok.Line
+	c.setLine(tok)
 	err := c.Compile(value)
 	if err != nil {
 		return err
@@ -1366,93 +1539,99 @@ func (c *Compiler) compileDestructuring(pattern ast.Node, value ast.Expression, 
 
 	c.destructCount++
 	tmpName := fmt.Sprintf("__destruct_tmp_%d", c.destructCount)
-	tmpSym := c.symbolTable.Define(tmpName, false)
-	if tmpSym.Scope == GlobalScope {
-		c.emit(code.OpSetGlobal, tmpSym.Index)
-	} else {
-		c.emit(code.OpSetLocal, tmpSym.Index)
+	tmpSym := c.defineScopedVar(tmpName, false)
+	c.emitDefineVar(tmpSym)
+
+	checkTarget := func(name string) error {
+		if isConst {
+			if _, ok := c.symbolTable.store[name]; ok {
+				return c.makeError(tok.Line, tok.Col, "cannot re-declare constant '%s'", name)
+			}
+			return nil
+		}
+		return c.checkNotConstRedecl(name, tok.Line, tok.Col)
 	}
 
 	switch pat := pattern.(type) {
 	case *ast.ArrayPattern:
 		for i, el := range pat.Elements {
 			if rp, ok := el.(*ast.RestPattern); ok {
-				sliceBuiltin, ok := c.symbolTable.Resolve("slice")
-				if !ok {
-					return fmt.Errorf("undefined builtin 'slice'")
+				if rp.Target == nil {
+					return c.makeError(tok.Line, tok.Col, "invalid rest destructuring target")
 				}
-				c.loadSymbol(sliceBuiltin)
+				if err := checkTarget(rp.Target.Value); err != nil {
+					return err
+				}
+				if err := c.emitBuiltin("slice"); err != nil {
+					return err
+				}
 				c.loadSymbol(tmpSym)
 				c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
 				c.emit(code.OpNull)
 				c.emit(code.OpNull)
 				c.emit(code.OpCall, 4)
 
-				targetSym := c.symbolTable.Define(rp.Target.Value, isConst)
-				if targetSym.Scope == GlobalScope {
-					c.emit(code.OpSetGlobal, targetSym.Index)
-				} else {
-					c.emit(code.OpSetLocal, targetSym.Index)
-				}
+				targetSym := c.defineScopedVar(rp.Target.Value, isConst)
+				c.emitDefineVar(targetSym)
 			} else if ident, ok := el.(*ast.Identifier); ok {
+				if err := checkTarget(ident.Value); err != nil {
+					return err
+				}
 				c.loadSymbol(tmpSym)
 				c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
 				c.emit(code.OpIndex)
 
-				sym := c.symbolTable.Define(ident.Value, isConst)
-				if sym.Scope == GlobalScope {
-					c.emit(code.OpSetGlobal, sym.Index)
-				} else {
-					c.emit(code.OpSetLocal, sym.Index)
-				}
+				sym := c.defineScopedVar(ident.Value, isConst)
+				c.emitDefineVar(sym)
 			}
 		}
 
 	case *ast.HashPattern:
 		for _, key := range pat.Keys {
+			if key == nil {
+				continue
+			}
+			if err := checkTarget(key.Value); err != nil {
+				return err
+			}
 			c.loadSymbol(tmpSym)
 			c.emit(code.OpConstant, c.addConstant(&object.String{Value: key.Value}))
 			c.emit(code.OpIndex)
 
-			sym := c.symbolTable.Define(key.Value, isConst)
-			if sym.Scope == GlobalScope {
-				c.emit(code.OpSetGlobal, sym.Index)
-			} else {
-				c.emit(code.OpSetLocal, sym.Index)
-			}
+			sym := c.defineScopedVar(key.Value, isConst)
+			c.emitDefineVar(sym)
 		}
 
 	case *ast.TuplePattern:
 		for i, el := range pat.Elements {
 			if rp, ok := el.(*ast.RestPattern); ok {
-				sliceBuiltin, ok := c.symbolTable.Resolve("slice")
-				if !ok {
-					return fmt.Errorf("undefined builtin 'slice'")
+				if rp.Target == nil {
+					return c.makeError(tok.Line, tok.Col, "invalid rest destructuring target")
 				}
-				c.loadSymbol(sliceBuiltin)
+				if err := checkTarget(rp.Target.Value); err != nil {
+					return err
+				}
+				if err := c.emitBuiltin("slice"); err != nil {
+					return err
+				}
 				c.loadSymbol(tmpSym)
 				c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
 				c.emit(code.OpNull)
 				c.emit(code.OpNull)
 				c.emit(code.OpCall, 4)
 
-				targetSym := c.symbolTable.Define(rp.Target.Value, isConst)
-				if targetSym.Scope == GlobalScope {
-					c.emit(code.OpSetGlobal, targetSym.Index)
-				} else {
-					c.emit(code.OpSetLocal, targetSym.Index)
-				}
+				targetSym := c.defineScopedVar(rp.Target.Value, isConst)
+				c.emitDefineVar(targetSym)
 			} else if ident, ok := el.(*ast.Identifier); ok {
+				if err := checkTarget(ident.Value); err != nil {
+					return err
+				}
 				c.loadSymbol(tmpSym)
 				c.emit(code.OpConstant, c.addConstant(&object.Integer{Value: int64(i)}))
 				c.emit(code.OpIndex)
 
-				sym := c.symbolTable.Define(ident.Value, isConst)
-				if sym.Scope == GlobalScope {
-					c.emit(code.OpSetGlobal, sym.Index)
-				} else {
-					c.emit(code.OpSetLocal, sym.Index)
-				}
+				sym := c.defineScopedVar(ident.Value, isConst)
+				c.emitDefineVar(sym)
 			}
 		}
 	}

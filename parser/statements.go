@@ -12,35 +12,77 @@ func (p *Parser) parseStatement() ast.Statement {
 		if p.peekTokenIs(token.ASSIGN) || p.peekTokenIs(token.PLUS_ASSIGN) ||
 			p.peekTokenIs(token.MINUS_ASSIGN) || p.peekTokenIs(token.MUL_ASSIGN) ||
 			p.peekTokenIs(token.DIV_ASSIGN) || p.peekTokenIs(token.COALESCE_ASSIGN) {
-			return p.parseReassignStatement()
+			if s := p.parseReassignStatement(); s != nil {
+				return s
+			}
+			return nil
 		}
 		return p.parseExpressionStatement()
 	case token.LET:
-		return p.parseLetStatement()
+		if s := p.parseLetStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.CONST:
-		return p.parseConstStatement()
+		if s := p.parseConstStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.RETURN:
-		return p.parseReturnStatement()
+		if s := p.parseReturnStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.WHILE:
-		return p.parseWhileStatement()
+		if s := p.parseWhileStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.FOR:
-		return p.parseForInStatement()
+		if s := p.parseForInStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.IMPORT:
-		return p.parseImportStatement()
+		if s := p.parseImportStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.STRUCT:
-		return p.parseStructStatement()
+		if s := p.parseStructStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.ENUM:
-		return p.parseEnumStatement()
+		if s := p.parseEnumStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.BREAK:
-		return p.parseBreakStatement()
+		if s := p.parseBreakStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.CONTINUE:
-		return p.parseContinueStatement()
+		if s := p.parseContinueStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.TRY:
-		return p.parseTryCatchStatement()
+		if s := p.parseTryCatchStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.THROW:
-		return p.parseThrowStatement()
+		if s := p.parseThrowStatement(); s != nil {
+			return s
+		}
+		return nil
 	case token.DEFER:
-		return p.parseDeferStatement()
+		if s := p.parseDeferStatement(); s != nil {
+			return s
+		}
+		return nil
 	default:
 		return p.parseExpressionStatement()
 	}
@@ -57,6 +99,9 @@ func (p *Parser) parseReassignStatement() *ast.ReassignStatement {
 
 	p.nextToken()
 	stmt.Value = p.parseExpression(LOWEST)
+	if stmt.Value == nil {
+		return nil
+	}
 
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
@@ -68,23 +113,10 @@ func (p *Parser) parseReassignStatement() *ast.ReassignStatement {
 func (p *Parser) parseWhileStatement() *ast.WhileStatement {
 	stmt := &ast.WhileStatement{Token: p.curToken}
 
-	hasParen := false
-	if p.peekTokenIs(token.LPAREN) {
-		hasParen = true
-		p.nextToken()
-	}
-
 	p.nextToken()
 	stmt.Condition = p.parseExpression(LOWEST)
-
-	if hasParen {
-		if !p.expectPeek(token.RPAREN) {
-			if p.peekTokenIs(token.LBRACE) {
-				p.nextToken()
-				_ = p.parseBlockStatement()
-			}
-			return nil
-		}
+	if stmt.Condition == nil {
+		return nil
 	}
 
 	if !p.expectPeek(token.LBRACE) {
@@ -126,11 +158,15 @@ func (p *Parser) parseLetStatement() *ast.LetStatement {
 	} else if p.peekTokenIs(token.LPAREN) {
 		p.nextToken()
 		stmt.Pattern = p.parseTuplePattern()
-	} else if p.peekTokenIs(token.IDENT) || token.IsKeyword(p.peekToken.Type) {
+	} else if p.peekTokenIs(token.IDENT) || p.peekTokenIs(token.SPAWN) {
 		p.nextToken()
 		stmt.Name = &ast.Identifier{Token: p.curToken, Value: p.curToken.Literal}
 	} else {
 		p.peekError(token.IDENT)
+		return nil
+	}
+
+	if stmt.Name == nil && stmt.Pattern == nil {
 		return nil
 	}
 
@@ -140,6 +176,9 @@ func (p *Parser) parseLetStatement() *ast.LetStatement {
 
 	p.nextToken()
 	stmt.Value = p.parseExpression(LOWEST)
+	if stmt.Value == nil {
+		return nil
+	}
 
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
@@ -160,11 +199,15 @@ func (p *Parser) parseConstStatement() *ast.ConstStatement {
 	} else if p.peekTokenIs(token.LPAREN) {
 		p.nextToken()
 		stmt.Pattern = p.parseTuplePattern()
-	} else if p.peekTokenIs(token.IDENT) || token.IsKeyword(p.peekToken.Type) {
+	} else if p.peekTokenIs(token.IDENT) {
 		p.nextToken()
 		stmt.Name = &ast.Identifier{Token: p.curToken, Value: p.curToken.Literal}
 	} else {
 		p.peekError(token.IDENT)
+		return nil
+	}
+
+	if stmt.Name == nil && stmt.Pattern == nil {
 		return nil
 	}
 
@@ -174,6 +217,9 @@ func (p *Parser) parseConstStatement() *ast.ConstStatement {
 
 	p.nextToken()
 	stmt.Value = p.parseExpression(LOWEST)
+	if stmt.Value == nil {
+		return nil
+	}
 
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
@@ -200,6 +246,9 @@ func (p *Parser) parseReturnStatement() *ast.ReturnStatement {
 	}
 
 	stmt.ReturnValue = p.parseExpression(LOWEST)
+	if stmt.ReturnValue == nil {
+		return nil
+	}
 
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
@@ -211,6 +260,9 @@ func (p *Parser) parseReturnStatement() *ast.ReturnStatement {
 func (p *Parser) parseExpressionStatement() ast.Statement {
 	firstToken := p.curToken
 	expr := p.parseExpression(LOWEST)
+	if expr == nil {
+		return nil
+	}
 
 	if p.peekTokenIs(token.ASSIGN) || p.peekTokenIs(token.PLUS_ASSIGN) ||
 		p.peekTokenIs(token.MINUS_ASSIGN) || p.peekTokenIs(token.MUL_ASSIGN) ||
@@ -220,6 +272,9 @@ func (p *Parser) parseExpressionStatement() ast.Statement {
 		op := assignToken.Literal
 		p.nextToken()
 		val := p.parseExpression(LOWEST)
+		if val == nil {
+			return nil
+		}
 
 		if p.peekTokenIs(token.SEMICOLON) {
 			p.nextToken()
@@ -288,6 +343,9 @@ func (p *Parser) parseForInStatement() *ast.ForInStatement {
 
 	p.nextToken()
 	stmt.Iterable = p.parseExpression(LOWEST)
+	if stmt.Iterable == nil {
+		return nil
+	}
 
 	if !p.expectPeek(token.LBRACE) {
 		return nil
@@ -356,8 +414,15 @@ func (p *Parser) parseStructStatement() *ast.StructStatement {
 			}
 		} else if p.curTokenIs(token.FUNCTION) {
 			fn := p.parseFunctionLiteral()
-			if fnLit, ok := fn.(*ast.FunctionLiteral); ok {
-				if fnLit.Name != "" && seenMethods[fnLit.Name] {
+			fnLit, ok := fn.(*ast.FunctionLiteral)
+			if !ok || fnLit == nil {
+				return nil
+			}
+			if fnLit.Name == "" {
+				errMsg := fmt.Sprintf("anonymous method not allowed in struct '%s' at line %d, col %d", stmt.Name.Value, fnLit.Token.Line, fnLit.Token.Col)
+				p.addSyntaxError(fnLit.Token.Line, fnLit.Token.Col, errMsg, fmt.Sprintf("struct '%s' method must have a name", stmt.Name.Value))
+			} else {
+				if seenMethods[fnLit.Name] {
 					errMsg := fmt.Sprintf("duplicate method '%s' in struct '%s' at line %d, col %d", fnLit.Name, stmt.Name.Value, fnLit.Token.Line, fnLit.Token.Col)
 					p.addSyntaxError(fnLit.Token.Line, fnLit.Token.Col, errMsg, fmt.Sprintf("duplicate method '%s' in struct '%s'", fnLit.Name, stmt.Name.Value))
 				}
@@ -426,6 +491,9 @@ func (p *Parser) parseEnumStatement() *ast.EnumStatement {
 				p.nextToken() // consume '='
 				p.nextToken() // move to expression
 				entry.Value = p.parseExpression(LOWEST)
+				if entry.Value == nil {
+					return nil
+				}
 			}
 			stmt.Entries = append(stmt.Entries, entry)
 			if p.peekTokenIs(token.COMMA) {
@@ -516,6 +584,9 @@ func (p *Parser) parseThrowStatement() *ast.ThrowStatement {
 	stmt := &ast.ThrowStatement{Token: p.curToken}
 	p.nextToken()
 	stmt.Value = p.parseExpression(LOWEST)
+	if stmt.Value == nil {
+		return nil
+	}
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
 	}
@@ -526,6 +597,9 @@ func (p *Parser) parseDeferStatement() *ast.DeferStatement {
 	stmt := &ast.DeferStatement{Token: p.curToken}
 	p.nextToken()
 	stmt.Call = p.parseExpression(LOWEST)
+	if stmt.Call == nil {
+		return nil
+	}
 	if p.peekTokenIs(token.SEMICOLON) {
 		p.nextToken()
 	}

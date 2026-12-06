@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -98,8 +99,11 @@ func DeserializeBundle(data []byte) (*Bundle, error) {
 	defer gr.Close()
 
 	var b Bundle
-	if err := json.NewDecoder(gr).Decode(&b); err != nil {
+	if err := json.NewDecoder(io.LimitReader(gr, MaxArchiveTotalSize)).Decode(&b); err != nil {
 		return nil, fmt.Errorf("failed to decode bundle JSON: %w", err)
+	}
+	if b.Files == nil {
+		b.Files = make(map[string]BundleFile)
 	}
 	return &b, nil
 }
@@ -107,6 +111,37 @@ func DeserializeBundle(data []byte) (*Bundle, error) {
 // IsBundleData checks if the provided byte slice begins with the BundleMagic header.
 func IsBundleData(data []byte) bool {
 	return bytes.HasPrefix(data, []byte(BundleMagic))
+}
+
+func normalizeBundleKey(rawPath string) (string, bool) {
+	p := strings.ReplaceAll(rawPath, "\\", "/")
+	switch {
+	case strings.HasPrefix(p, "embed:/bundle/"):
+		p = strings.TrimPrefix(p, "embed:/bundle/")
+	case strings.HasPrefix(p, "embed:bundle/"):
+		p = strings.TrimPrefix(p, "embed:bundle/")
+	case p == "embed:bundle" || p == "embed:/bundle":
+		return "", false
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", false
+	}
+	cleaned := path.Clean(p)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func resolveBundleReturn(matchedKey string, f BundleFile) (string, *BundleFile, bool) {
+	if f.VirtualPath != "" && f.VirtualPath != matchedKey {
+		if targetFile, ok := activeBundle.Files[f.VirtualPath]; ok {
+			return "embed:bundle/" + f.VirtualPath, &targetFile, true
+		}
+	}
+	return "embed:bundle/" + matchedKey, &f, true
 }
 
 // ResolveBundleModule searches the active bundle for an import path.
@@ -120,16 +155,38 @@ func ResolveBundleModule(importPath string, currentBaseDir string) (string, *Bun
 		return "", nil, false
 	}
 
-	normImport := filepath.ToSlash(filepath.Clean(importPath))
+	normImport := path.Clean(strings.ReplaceAll(importPath, "\\", "/"))
 	isExplicitRel := strings.HasPrefix(importPath, "./") || strings.HasPrefix(importPath, "../")
-	normBase := filepath.ToSlash(currentBaseDir)
+	normBase := strings.ReplaceAll(currentBaseDir, "\\", "/")
 
 	// 1. Relative resolution first when currentBaseDir is inside embed:bundle
-	if strings.HasPrefix(normBase, "embed:bundle") {
-		base := strings.TrimPrefix(normBase, "embed:bundle/")
+	isBundleBase := strings.HasPrefix(normBase, "embed:bundle") || strings.HasPrefix(normBase, "embed:/bundle")
+	if isBundleBase {
+		base := normBase
+		base = strings.TrimPrefix(base, "embed:/bundle/")
+		base = strings.TrimPrefix(base, "embed:bundle/")
+		base = strings.TrimPrefix(base, "embed:/bundle")
 		base = strings.TrimPrefix(base, "embed:bundle")
+		base = strings.TrimPrefix(base, "/")
+
 		rel := path.Clean(path.Join(base, normImport))
 		rel = strings.TrimPrefix(rel, "./")
+
+		if isExplicitRel && (rel == ".." || strings.HasPrefix(rel, "../")) {
+			// Only allow explicit ../ that was directly bundled at root
+			extCandidates := []string{
+				rel,
+				rel + ".bmd",
+				path.Join(rel, "main.bmd"),
+				path.Join(rel, "index.bmd"),
+			}
+			for _, cand := range extCandidates {
+				if f, ok := activeBundle.Files[cand]; ok {
+					return resolveBundleReturn(cand, f)
+				}
+			}
+			return "", nil, false
+		}
 
 		candidates := []string{
 			rel,
@@ -141,30 +198,36 @@ func ResolveBundleModule(importPath string, currentBaseDir string) (string, *Bun
 		}
 		for _, cand := range candidates {
 			if f, ok := activeBundle.Files[cand]; ok {
-				return "embed:bundle/" + cand, &f, true
+				return resolveBundleReturn(cand, f)
 			}
+		}
+
+		// Relative imports from within an embedded bundle directory must not
+		// fall back to unrelated global files of the same basename.
+		if isExplicitRel {
+			return "", nil, false
 		}
 	}
 
 	// 2. Direct match on import key
 	if f, ok := activeBundle.Files[importPath]; ok {
-		return "embed:bundle/" + importPath, &f, true
+		return resolveBundleReturn(importPath, f)
 	}
 	if f, ok := activeBundle.Files[normImport]; ok {
-		return "embed:bundle/" + normImport, &f, true
+		return resolveBundleReturn(normImport, f)
 	}
 
 	// 3. Fallback: match by package/module suffix for non-relative imports
 	if !isExplicitRel {
 		for k, f := range activeBundle.Files {
-			cleanK := filepath.ToSlash(filepath.Clean(k))
+			cleanK := path.Clean(strings.ReplaceAll(k, "\\", "/"))
 			if cleanK == normImport ||
 				cleanK == normImport+".bmd" ||
 				strings.HasSuffix(cleanK, "/"+normImport) ||
 				strings.HasSuffix(cleanK, "/"+normImport+".bmd") ||
 				strings.HasSuffix(cleanK, "/"+normImport+"/main.bmd") ||
 				strings.HasSuffix(cleanK, "/"+normImport+"/index.bmd") {
-				return "embed:bundle/" + k, &f, true
+				return resolveBundleReturn(k, f)
 			}
 		}
 	}
@@ -173,7 +236,7 @@ func ResolveBundleModule(importPath string, currentBaseDir string) (string, *Bun
 }
 
 // ReadActiveBundleFile returns the source code bytes for an embed:bundle/ file path.
-func ReadActiveBundleFile(path string) ([]byte, error) {
+func ReadActiveBundleFile(filePath string) ([]byte, error) {
 	activeBundleMu.RLock()
 	defer activeBundleMu.RUnlock()
 
@@ -181,25 +244,29 @@ func ReadActiveBundleFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("no active bundle loaded")
 	}
 
-	key := strings.TrimPrefix(path, "embed:bundle/")
-	key = filepath.ToSlash(filepath.Clean(key))
+	key, ok := normalizeBundleKey(filePath)
+	if !ok {
+		return nil, fmt.Errorf("invalid bundled file path: %s", filePath)
+	}
 
-	if f, ok := activeBundle.Files[key]; ok {
+	if f, found := activeBundle.Files[key]; found {
+		return []byte(f.Content), nil
+	}
+	if f, found := activeBundle.Files["./"+key]; found {
 		return []byte(f.Content), nil
 	}
 
-	// Try without clean or with suffix match
 	for k, f := range activeBundle.Files {
-		if filepath.ToSlash(filepath.Clean(k)) == key {
+		if normK, okK := normalizeBundleKey(k); okK && normK == key {
 			return []byte(f.Content), nil
 		}
 	}
 
-	return nil, fmt.Errorf("bundled file not found: %s", path)
+	return nil, fmt.Errorf("bundled file not found: %s", filePath)
 }
 
 // GetBundleManifest returns the manifest associated with an embedded bundle file, if any.
-func GetBundleManifest(path string) (*Manifest, bool) {
+func GetBundleManifest(filePath string) (*Manifest, bool) {
 	activeBundleMu.RLock()
 	defer activeBundleMu.RUnlock()
 
@@ -207,15 +274,20 @@ func GetBundleManifest(path string) (*Manifest, bool) {
 		return nil, false
 	}
 
-	key := strings.TrimPrefix(path, "embed:bundle/")
-	key = filepath.ToSlash(filepath.Clean(key))
+	key, ok := normalizeBundleKey(filePath)
+	if !ok {
+		return nil, false
+	}
 
-	if f, ok := activeBundle.Files[key]; ok && f.Manifest != nil {
+	if f, found := activeBundle.Files[key]; found && f.Manifest != nil {
+		return f.Manifest, true
+	}
+	if f, found := activeBundle.Files["./"+key]; found && f.Manifest != nil {
 		return f.Manifest, true
 	}
 
 	for k, f := range activeBundle.Files {
-		if filepath.ToSlash(filepath.Clean(k)) == key && f.Manifest != nil {
+		if normK, okK := normalizeBundleKey(k); okK && normK == key && f.Manifest != nil {
 			return f.Manifest, true
 		}
 	}
@@ -225,13 +297,14 @@ func GetBundleManifest(path string) (*Manifest, bool) {
 
 // FindPackageManifest searches upwards from a file path on disk to find the nearest bmdpkg.json manifest.
 func FindPackageManifest(filePath string) (*Manifest, string) {
-	if strings.HasPrefix(filePath, "embed:bundle/") {
+	normPath := strings.ReplaceAll(filePath, "\\", "/")
+	if strings.HasPrefix(normPath, "embed:bundle/") || strings.HasPrefix(normPath, "embed:/bundle/") {
 		if m, ok := GetBundleManifest(filePath); ok {
 			return m, ""
 		}
 		return nil, ""
 	}
-	if strings.HasPrefix(filePath, "embed:stdlib/") {
+	if strings.HasPrefix(normPath, "embed:stdlib/") || strings.HasPrefix(normPath, "embed:/stdlib/") {
 		return nil, ""
 	}
 
@@ -337,6 +410,16 @@ func BuildBundle(
 		normImport := filepath.ToSlash(filepath.Clean(importPath))
 		isRelSpec := strings.HasPrefix(importPath, "./") || strings.HasPrefix(importPath, "../")
 
+		// If resolved path is inside an external package directory (pkgDir != "" and pkgDir != mainDir),
+		// preserve the entry's relative path inside the package so nested relative imports resolve accurately.
+		entryVirtual := ""
+		if pkgDir != "" && filepath.Clean(pkgDir) != filepath.Clean(mainDir) && !isRelSpec && importPath != resolvedPath {
+			if relEntry, relErr := filepath.Rel(pkgDir, resolvedPath); relErr == nil && !strings.HasPrefix(relEntry, "..") {
+				entryVirtual = filepath.ToSlash(path.Join(normImport, filepath.ToSlash(relEntry)))
+				bf.VirtualPath = entryVirtual
+			}
+		}
+
 		// Register clean relative path from mainDir so nested "./helper.bmd" in distinct subdirs stay isolated
 		registeredRel := false
 		if rel, err := filepath.Rel(mainDir, resolvedPath); err == nil && !strings.HasPrefix(rel, "..") {
@@ -356,33 +439,43 @@ func BuildBundle(
 			if _, exists := bundle.Files[normImport]; !exists {
 				bundle.Files[normImport] = bf
 			}
+			if entryVirtual != "" {
+				if _, exists := bundle.Files[entryVirtual]; !exists {
+					bundle.Files[entryVirtual] = bf
+				}
+			}
 		}
 
-		// If resolved path is inside a package directory, walk and include all .bmd sibling files
-		if pkgDir != "" {
-			_ = filepath.Walk(pkgDir, func(path string, info os.FileInfo, err error) error {
+		// If resolved path is inside an external package directory, walk and include all .bmd sibling files
+		if pkgDir != "" && filepath.Clean(pkgDir) != filepath.Clean(mainDir) {
+			_ = filepath.Walk(pkgDir, func(p string, info os.FileInfo, err error) error {
 				if err != nil || info.IsDir() {
 					return nil
 				}
-				if strings.HasSuffix(path, ".bmd") {
-					relToPkg, err := filepath.Rel(pkgDir, path)
+				if strings.HasSuffix(p, ".bmd") {
+					relToPkg, err := filepath.Rel(pkgDir, p)
 					if err == nil {
 						relSlash := filepath.ToSlash(relToPkg)
-						if _, exists := bundle.Files[relSlash]; !exists {
-							content, err := os.ReadFile(path)
-							if err == nil {
-								bundle.Files[relSlash] = BundleFile{
-									VirtualPath: relSlash,
+						content, err := os.ReadFile(p)
+						if err == nil {
+							scopedKey := filepath.ToSlash(path.Join(normImport, relSlash))
+							if _, exists := bundle.Files[scopedKey]; !exists {
+								bundle.Files[scopedKey] = BundleFile{
+									VirtualPath: scopedKey,
 									Content:     string(content),
 									Manifest:    manifest,
 									PackageName: pkgName,
 								}
-								// Also register prefixed with importPath
-								bundle.Files[filepath.ToSlash(filepath.Join(normImport, relSlash))] = BundleFile{
-									VirtualPath: filepath.ToSlash(filepath.Join(normImport, relSlash)),
-									Content:     string(content),
-									Manifest:    manifest,
-									PackageName: pkgName,
+							}
+							if pkgName != "" && pkgName != normImport {
+								pkgScopedKey := filepath.ToSlash(path.Join(pkgName, relSlash))
+								if _, exists := bundle.Files[pkgScopedKey]; !exists {
+									bundle.Files[pkgScopedKey] = BundleFile{
+										VirtualPath: scopedKey,
+										Content:     string(content),
+										Manifest:    manifest,
+										PackageName: pkgName,
+									}
 								}
 							}
 						}

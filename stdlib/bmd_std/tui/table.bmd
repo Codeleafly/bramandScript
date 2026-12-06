@@ -50,6 +50,9 @@ let get_table_border = fn(style_name) {
 
 // Calculate maximum column widths based on headers and rows
 let calc_col_widths = fn(headers, rows) {
+    if headers == null || len(headers) == 0 {
+        return [];
+    }
     let widths = [];
     let col_count = len(headers);
     let i = 0;
@@ -58,6 +61,7 @@ let calc_col_widths = fn(headers, rows) {
         i = i + 1;
     }
 
+    if rows == null { return widths; }
     let r = 0;
     while r < len(rows) {
         let row = rows[r];
@@ -86,6 +90,12 @@ let repeat_char = fn(ch, count) {
 
 // Render full table string from headers, rows, and options
 let render_table = fn(headers, rows, opts) {
+    if headers == null || len(headers) == 0 {
+        return "";
+    }
+    if rows == null {
+        rows = [];
+    }
     if opts == null { opts = {}; }
     let b = get_table_border(opts.border);
     let border_color = "";
@@ -103,6 +113,9 @@ let render_table = fn(headers, rows, opts) {
 
     // Responsive fitting: calculate terminal width and scale/truncate columns if table exceeds screen
     let term_w = terminal.width();
+    if opts["max_width"] != null {
+        term_w = opts["max_width"];
+    }
     if term_w == null || term_w <= 0 {
         term_w = 80;
     }
@@ -115,6 +128,7 @@ let render_table = fn(headers, rows, opts) {
     let total_content = 0;
     let c_idx = 0;
     while c_idx < col_count {
+        if widths[c_idx] < 0 { widths[c_idx] = 0; }
         total_content = total_content + widths[c_idx];
         c_idx = c_idx + 1;
     }

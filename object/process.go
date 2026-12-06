@@ -11,16 +11,22 @@ import (
 
 // Process represents an active or finished child OS process with streamed stdio pipes.
 type Process struct {
-	Cmd      *exec.Cmd
-	Stdin    io.WriteCloser
-	Stdout   io.ReadCloser
-	Stderr   io.ReadCloser
-	PID      int
-	Exited   bool
-	ExitCode int
+	Cmd       *exec.Cmd
+	Stdin     io.WriteCloser
+	Stdout    io.ReadCloser
+	Stderr    io.ReadCloser
+	PID       int
+	Exited    bool
+	ExitCode  int
+	WaitErr   error
+	StdoutBuf []byte
+	StderrBuf []byte
 
-	Mu      sync.Mutex
-	stdinMu sync.Mutex
+	Mu       sync.Mutex
+	stdinMu  sync.Mutex
+	stdoutMu sync.Mutex
+	stderrMu sync.Mutex
+	waitOnce sync.Once
 }
 
 // Type returns the ObjectType for Process.
@@ -68,12 +74,15 @@ func (p *Process) ReadStdout(maxBytes int) ([]byte, error) {
 	if maxBytes == 0 {
 		return []byte{}, nil
 	}
+	p.stdoutMu.Lock()
+	defer p.stdoutMu.Unlock()
 	if p.Stdout == nil {
 		return nil, io.EOF
 	}
 	buf := make([]byte, maxBytes)
 	n, err := p.Stdout.Read(buf)
 	if n > 0 {
+		p.StdoutBuf = append(p.StdoutBuf, buf[:n]...)
 		return buf[:n], nil
 	}
 	return nil, err
@@ -81,10 +90,16 @@ func (p *Process) ReadStdout(maxBytes int) ([]byte, error) {
 
 // ReadStdoutAll reads all remaining bytes from stdout until EOF.
 func (p *Process) ReadStdoutAll() ([]byte, error) {
+	p.stdoutMu.Lock()
+	defer p.stdoutMu.Unlock()
 	if p.Stdout == nil {
 		return []byte{}, nil
 	}
-	return io.ReadAll(p.Stdout)
+	data, err := io.ReadAll(p.Stdout)
+	if len(data) > 0 {
+		p.StdoutBuf = append(p.StdoutBuf, data...)
+	}
+	return data, err
 }
 
 // ReadStderr reads up to maxBytes from the process's stderr pipe.
@@ -95,12 +110,15 @@ func (p *Process) ReadStderr(maxBytes int) ([]byte, error) {
 	if maxBytes == 0 {
 		return []byte{}, nil
 	}
+	p.stderrMu.Lock()
+	defer p.stderrMu.Unlock()
 	if p.Stderr == nil {
 		return nil, io.EOF
 	}
 	buf := make([]byte, maxBytes)
 	n, err := p.Stderr.Read(buf)
 	if n > 0 {
+		p.StderrBuf = append(p.StderrBuf, buf[:n]...)
 		return buf[:n], nil
 	}
 	return nil, err
@@ -108,40 +126,45 @@ func (p *Process) ReadStderr(maxBytes int) ([]byte, error) {
 
 // ReadStderrAll reads all remaining bytes from stderr until EOF.
 func (p *Process) ReadStderrAll() ([]byte, error) {
+	p.stderrMu.Lock()
+	defer p.stderrMu.Unlock()
 	if p.Stderr == nil {
 		return []byte{}, nil
 	}
-	return io.ReadAll(p.Stderr)
+	data, err := io.ReadAll(p.Stderr)
+	if len(data) > 0 {
+		p.StderrBuf = append(p.StderrBuf, data...)
+	}
+	return data, err
 }
 
 // Wait waits for the process to exit and returns the exit code and PID.
 func (p *Process) Wait() (int, int, error) {
-	p.Mu.Lock()
-	if p.Exited {
-		code := p.ExitCode
-		pid := p.PID
-		p.Mu.Unlock()
-		return code, pid, nil
+	if p == nil || p.Cmd == nil {
+		return -1, 0, fmt.Errorf("process is nil")
 	}
-	p.Mu.Unlock()
-
-	err := p.Cmd.Wait()
+	p.waitOnce.Do(func() {
+		err := p.Cmd.Wait()
+		p.Mu.Lock()
+		defer p.Mu.Unlock()
+		p.Exited = true
+		if err != nil {
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				p.ExitCode = exitErr.ExitCode()
+				p.WaitErr = nil
+			} else {
+				p.ExitCode = -1
+				p.WaitErr = err
+			}
+		} else {
+			p.ExitCode = 0
+			p.WaitErr = nil
+		}
+	})
 
 	p.Mu.Lock()
 	defer p.Mu.Unlock()
-	p.Exited = true
-
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			p.ExitCode = exitErr.ExitCode()
-			return p.ExitCode, p.PID, nil
-		}
-		p.ExitCode = -1
-		return -1, p.PID, err
-	}
-
-	p.ExitCode = 0
-	return 0, p.PID, nil
+	return p.ExitCode, p.PID, p.WaitErr
 }
 
 // Kill sends an OS signal to terminate the process.

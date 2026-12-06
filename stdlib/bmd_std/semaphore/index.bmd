@@ -1,47 +1,52 @@
 // BramandScript Standard Library :: Counting Semaphore (std/semaphore)
-// Concurrency limiter and permit manager for spawn tasks using buffered channels.
+// Concurrency limiter and permit manager for spawn tasks using atomic mutex-guarded permit queue.
 
 let new = fn(capacity = 1) {
-    if capacity < 1 {
+    if capacity == null || capacity < 1 {
         capacity = 1;
     }
 
-    let tokens = chan(capacity);
     let mu = mutex();
     let current_permits = capacity;
-
-    // Pre-populate tokens channel
-    let i = 0;
-    while i < capacity {
-        tokens.send(true);
-        i += 1;
-    }
+    let waiters = [];
 
     let acquire = fn() {
-        tokens.recv();
         mu.lock();
-        current_permits -= 1;
-        mu.unlock();
-        return true;
-    };
-
-    let try_acquire = fn() {
-        let ok = tokens.try_recv();
-        if ok {
-            mu.lock();
+        if current_permits > 0 {
             current_permits -= 1;
             mu.unlock();
             return true;
         }
+        let w = chan(1);
+        push(waiters, w);
+        mu.unlock();
+        w.recv();
+        return true;
+    };
+
+    let try_acquire = fn() {
+        mu.lock();
+        if current_permits > 0 {
+            current_permits -= 1;
+            mu.unlock();
+            return true;
+        }
+        mu.unlock();
         return false;
     };
 
     let release = fn() {
         mu.lock();
+        if len(waiters) > 0 {
+            let w = waiters[0];
+            waiters = slice(waiters, 1, len(waiters));
+            mu.unlock();
+            w.send(true);
+            return true;
+        }
         if current_permits < capacity {
             current_permits += 1;
             mu.unlock();
-            tokens.send(true);
             return true;
         }
         mu.unlock();

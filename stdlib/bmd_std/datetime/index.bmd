@@ -56,10 +56,11 @@ let add_seconds = fn(val, secs) {
 };
 
 let duration = fn(ms) {
-    let s = ms / 1000;
-    let m = s / 60;
-    let h = m / 60;
-    let d = h / 24;
+    let ms_f = ms * 1.0;
+    let s = ms_f / 1000.0;
+    let m = s / 60.0;
+    let h = m / 60.0;
+    let d = h / 24.0;
 
     return {
         "ms": ms,
@@ -96,10 +97,10 @@ let from_ms = fn(ms) {
         }
         return {
             "ms": d_ms,
-            "days": d_ms / 86400000,
-            "hours": d_ms / 3600000,
-            "minutes": d_ms / 60000,
-            "seconds": d_ms / 1000
+            "days": (d_ms * 1.0) / 86400000.0,
+            "hours": (d_ms * 1.0) / 3600000.0,
+            "minutes": (d_ms * 1.0) / 60000.0,
+            "seconds": (d_ms * 1.0) / 1000.0
         };
     };
     p["is_leap_year"] = fn() {
@@ -123,13 +124,20 @@ let parse = fn(raw_str, layout) {
 
 let new = fn(year, month, day, hour = 0, minute = 0, second = 0) {
     let pad = fn(n) {
-        let s = str(n);
+        let s = str(int(n));
         if len(s) == 1 {
             return "0" + s;
         }
         return s;
     };
-    let isoStr = str(year) + "-" + pad(month) + "-" + pad(day) + "T" + pad(hour) + ":" + pad(minute) + ":" + pad(second) + "Z";
+    let pad4 = fn(y) {
+        let s = str(int(y));
+        while len(s) < 4 {
+            s = "0" + s;
+        }
+        return s;
+    };
+    let isoStr = pad4(year) + "-" + pad(month) + "-" + pad(day) + "T" + pad(hour) + ":" + pad(minute) + ":" + pad(second) + "Z";
     return parse(isoStr);
 };
 
