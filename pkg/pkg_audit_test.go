@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -456,14 +457,14 @@ func TestPkg04_BundleNestedRelativeImportsInExternalPackage(t *testing.T) {
 	}
 
 	// Step 2: resolve ./helper.bmd relative to src/
-	baseDir := filepath.ToSlash(filepath.Dir(entryVPath))
+	baseDir := path.Dir(entryVPath)
 	helperVPath, helperFileObj, ok := ResolveBundleModule("./helper.bmd", baseDir)
 	if !ok || helperFileObj == nil {
 		t.Fatalf("failed resolving nested ./helper.bmd from %s", baseDir)
 	}
 
 	// Step 3: resolve ../common/util.bmd relative to src/
-	helperBase := filepath.ToSlash(filepath.Dir(helperVPath))
+	helperBase := path.Dir(helperVPath)
 	utilVPath, utilFileObj, ok := ResolveBundleModule("../common/util.bmd", helperBase)
 	if !ok || utilFileObj == nil || !strings.Contains(utilFileObj.Content, "base = 40") {
 		t.Fatalf("failed resolving nested ../common/util.bmd from %s (got vpath=%s, ok=%v)", helperBase, utilVPath, ok)
